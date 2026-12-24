@@ -1,7 +1,9 @@
+<img src="icon/roomy.png" width="112" alt="">
+
 # Roomy
 
-See what uses your Mac's disk and memory, and clean up what your tools can build again.
-A native macOS app written in [Blood](https://github.com/anomalyco/blood), drawn with its `ui` library.
+See what uses your computer's disk and memory, and clean up what your tools can build again.
+A native app for macOS and Windows, written in [Blood](https://github.com/anomalyco/blood), drawn with its `ui` library.
 
 ![Roomy filling up with what can be rebuilt, then moving three folders to the Trash](media/demo.gif)
 

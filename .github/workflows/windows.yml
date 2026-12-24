@@ -61,7 +61,9 @@ jobs:
       - name: Test
         run: blood test
 
+      # Says more in one go when something breaks.
       - name: Build
+        if: ${{ !cancelled() }}
         run: |
           ./build-windows.ps1
           dumpbin /nologo /dependents /headers Roomy.exe | Select-String 'dll|subsystem|size of image'

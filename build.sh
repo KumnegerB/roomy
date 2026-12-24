@@ -4,7 +4,8 @@ set -e
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
 app=Roomy.app/Contents
-mkdir -p "$app/MacOS"
+mkdir -p "$app/MacOS" "$app/Resources"
+cp icon/roomy.icns "$app/Resources/"
 blood build roomy.main --release -o "$app/MacOS/roomy"
 cat > "$app/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -12,9 +13,10 @@ cat > "$app/Info.plist" <<'P'
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>Roomy</string>
   <key>CFBundleIdentifier</key><string>local.roomy</string>
+  <key>CFBundleIconFile</key><string>roomy</string>
   <key>CFBundleExecutable</key><string>roomy</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleShortVersionString</key><string>0.2</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSDesktopFolderUsageDescription</key><string>Roomy reads file names and sizes to show what is using space.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>Roomy reads file names and sizes to show what is using space.</string>

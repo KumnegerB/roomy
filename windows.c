@@ -23,7 +23,7 @@ static wchar_t *wide_path(const char *path, uint64_t len, bool raw) {
     wchar_t *out = malloc(((size_t)n + 8) * sizeof(wchar_t));
     if (!out) return NULL;
     size_t at = 0;
-    if (raw && path[0] != '/' && path[0] != '\\') { wcscpy(out, L"\\\\?\\"); at = 4; }
+    if (raw && path[0] != '/' && path[0] != '\\') { memcpy(out, L"\\\\?\\", 4 * sizeof(wchar_t)); at = 4; }
     MultiByteToWideChar(CP_UTF8, 0, path, (int)len, out + at, n);
     out[at + (size_t)n] = 0;
     for (wchar_t *c = out + at; *c; c++) if (*c == L'/') *c = L'\\';
@@ -160,7 +160,7 @@ int64_t roomy_win_memory(uint8_t *out, uint64_t cap) {
             if (p->name.Buffer) { if (n > 63) n = 63; memcpy(file, p->name.Buffer, n * sizeof(wchar_t)); file[n] = 0; }
             char name[256], raw[256]; bool windows = false;
             friendly(pid, p->session, file, name, sizeof(name), &windows);
-            if (!WideCharToMultiByte(CP_UTF8, 0, file, -1, raw, sizeof(raw), NULL, NULL) || !raw[0]) strcpy(raw, "-");
+            if (!WideCharToMultiByte(CP_UTF8, 0, file, -1, raw, sizeof(raw), NULL, NULL) || !raw[0]) memcpy(raw, "-", 2);
             char row[640];
             int len = snprintf(row, sizeof(row), "%lu %llu %d %s\t%s\n", pid, (unsigned long long)p->own.QuadPart, windows ? 1 : 0, raw, name);
             if (len > 0 && (size_t)len < sizeof(row) && used + (uint64_t)len <= cap) { memcpy(out + used, row, (size_t)len); used += (uint64_t)len; }
@@ -228,9 +228,9 @@ static BOOL CALLBACK dress(HWND w, LPARAM done) {
     if (pid != GetCurrentProcessId() || !IsWindowVisible(w)) return TRUE;
     HMODULE me = GetModuleHandleW(NULL);
     HICON big = LoadImageW(me, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED);
-    HICON small = LoadImageW(me, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    HICON tiny = LoadImageW(me, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     if (big) PostMessageW(w, WM_SETICON, ICON_BIG, (LPARAM)big);
-    if (small) PostMessageW(w, WM_SETICON, ICON_SMALL, (LPARAM)small);
+    if (tiny) PostMessageW(w, WM_SETICON, ICON_SMALL, (LPARAM)tiny);
     *(int32_t *)done = 1;
     return TRUE;
 }
