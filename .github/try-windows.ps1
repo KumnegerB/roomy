@@ -16,24 +16,46 @@ Make 'engine\Cargo.toml' 0; Make 'engine\target\debug\engine.exe' 220; Make 'eng
 Make 'lab\data\samples.csv' 147; Make 'lab\.venv\pyvenv.cfg' 0; Make 'lab\.venv\lib\torch.dll' 157
 Make 'design\poster.psd' 92; Make 'backup\target\family-photos.zip' 94
 
-function Run([string[]]$steps) {
-    $p = Start-Process $exe -ArgumentList (@('--script') + $steps) -PassThru -WorkingDirectory $shots
-    if (-not $p.WaitForExit(90000)) { $p.Kill(); throw "Still running: $steps" }
-    if ($p.ExitCode -ne 0) { throw "Exit $($p.ExitCode): $steps" }
+$problems = @()
+# Runs scripts side by side, two at a time, and notes what went wrong instead of stopping.
+function Run([string[]]$scripts) {
+    $busy = @()
+    $wait = [System.Collections.Generic.Queue[string]]::new([string[]]$scripts)
+    while ($wait.Count -or $busy.Count) {
+        while ($wait.Count -and $busy.Count -lt 2) {
+            $steps = $wait.Dequeue()
+            $busy += [pscustomobject]@{ Steps = $steps; From = Get-Date; P = Start-Process $exe -ArgumentList "--script $steps" -PassThru -WorkingDirectory $shots }
+        }
+        Start-Sleep -Milliseconds 200
+        $busy = @(foreach ($b in $busy) {
+            $sec = ((Get-Date) - $b.From).TotalSeconds
+            $b.P.Refresh()
+            if (-not $b.P.HasExited -and $sec -lt 80) { $b; continue }
+            $note = if ($b.P.HasExited) { "exit $($b.P.ExitCode)" } else { "still running, stopped" }
+            Write-Host ("{0:n1}s, {1:n1}s of CPU, {2}: {3}" -f $sec, $b.P.TotalProcessorTime.TotalSeconds, $note, $b.Steps)
+            if (-not $b.P.HasExited) { $b.P.Kill() }
+            if ($note -ne 'exit 0') { $script:problems += "${note}: $($b.Steps)" }
+        })
+    }
 }
-Run @($top, 'rest', 'rings.png', 'click:379,27', 'rest', 'blocks.png', 'click:519,27', 'rest', 'city.png', 'hover:420,330', 'rest', 'hover.png')
-Run @('start', 'rest', 'start.png')
-Run @('memory', 'wait:2500', 'click:379,27', 'wait:1500', 'memory.png')
+Run @(
+    'start now start0.png wait:500 start.png'
+    "$top now scan0.png wait:1000 scan1.png"
+    'memory now memory0.png wait:1500 memory.png'
+    "$top rest rings.png"
+    "$top rest click:379,27 rest blocks.png"
+    "$top rest click:519,27 rest city.png"
+)
 
 # Tick two folders, review them, and move them to the Recycle Bin.
-Run @($top, 'rest', 'click:1030,150', 'rest', 'clean.png', 'click:1030,395', 'click:1030,439', 'rest', 'click:1030,716', 'rest', 'review.png', 'click:1030,342', 'rest', 'wait:2500', 'moved.png')
+Run @("$top rest click:1030,150 rest clean.png click:1030,395 click:1030,439 rest click:1030,716 rest review.png click:1030,342 rest wait:1500 moved.png")
 $bin = @((New-Object -ComObject Shell.Application).Namespace(10).Items() | ForEach-Object { $_.Name })
 Write-Host "In the Recycle Bin: $($bin -join ', ')"
-if (Test-Path "$top\engine\target") { throw 'engine\target was not moved' }
-if (Test-Path "$top\shop\node_modules") { throw 'shop\node_modules was not moved' }
-if ('target' -notin $bin -or 'node_modules' -notin $bin) { throw 'They are gone, but not in the Recycle Bin' }
-if (-not (Test-Path "$top\backup\target\family-photos.zip")) { throw 'It touched a folder that is not a build' }
-if (-not (Test-Path "$top\shop\public\hero.mov")) { throw 'It touched a file that is not a build' }
+if (Test-Path "$top\engine\target") { $problems += 'engine\target was not moved' }
+if (Test-Path "$top\shop\node_modules") { $problems += 'shop\node_modules was not moved' }
+if ('target' -notin $bin -or 'node_modules' -notin $bin) { $problems += 'They are gone, but not in the Recycle Bin' }
+if (-not (Test-Path "$top\backup\target\family-photos.zip")) { $problems += 'It touched a folder that is not a build' }
+if (-not (Test-Path "$top\shop\public\hero.mov")) { $problems += 'It touched a file that is not a build' }
 
 # A real window: does it open, stay open, and rest?
 $p = Start-Process $exe -ArgumentList $top -PassThru
@@ -44,9 +66,12 @@ $map = New-Object System.Drawing.Bitmap $area.Width, $area.Height
 [System.Drawing.Graphics]::FromImage($map).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
 $map.Save("$shots\window.png")
 $p.Refresh()
-if ($p.HasExited) { throw "The window closed by itself with exit $($p.ExitCode)" }
+if ($p.HasExited) { $problems += "The window closed by itself with exit $($p.ExitCode)" }
+else {
 $one = $p.TotalProcessorTime; Start-Sleep 5; $p.Refresh()
 Write-Host ("Window: '{0}', {1:n0} MB, {2:n1}% of one core while idle" -f $p.MainWindowTitle, ($p.WorkingSet64 / 1MB), (($p.TotalProcessorTime - $one).TotalSeconds / 5 * 100))
 [void]$p.CloseMainWindow()
-if (-not $p.WaitForExit(10000)) { $p.Kill(); throw 'It did not close when asked' }
-Write-Host "Closed with exit $($p.ExitCode)"
+if (-not $p.WaitForExit(10000)) { $p.Kill(); $problems += 'It did not close when asked' } else { Write-Host "Closed with exit $($p.ExitCode)" }
+}
+$problems | ForEach-Object { Write-Host "PROBLEM: $_" }
+if ($problems.Count) { exit 1 }
