@@ -112,9 +112,9 @@ fn settle_move(mut s: State, o: Outcome) {
         for i in 0..s.stage.items.len() { s.stage.items[i].stir = 1.0 }
     }
     if s.leaving == 0 {
-        s.news = if s.failed == 0 { "${human(s.moved, 1000)} is in the Trash. Empty it to get the space back." }
+        s.news = if s.failed == 0 { "${human(s.moved, 1000)} is in the ${bin_name()}. Empty it to get the space back." }
             else if s.moved == 0 { "Nothing moved. ${o.problem}." }
-            else { "${human(s.moved, 1000)} is in the Trash. ${s.failed} couldn't be moved." }
+            else { "${human(s.moved, 1000)} is in the ${bin_name()}. ${s.failed} couldn't be moved." }
         s.picks.clear()
         s.review = false
         refresh(mut s)
@@ -239,17 +239,18 @@ fn choose(mut s: State, key: u64, jobs: std.sync.Channel<Job>) {
     open(mut s, node)
 }
 
-fn reveal(s: State) needs { std.sys.Process } {
+fn reveal(s: State) needs { std.sys.Process, WinSys } {
     if s.disk.nodes.len() == 0 { return }
     let id = s.selected ?? s.disk_at
     // "Small files" is a group, not a real file, so show its folder.
     if s.disk.nodes[id.to_u64()].kind is .Small { id = s.disk.nodes[id.to_u64()].parent }
+    if std.os.windows() { win_reveal(s.disk.path(id)); return }
     let cmd = std.sys.command("/usr/bin/open")
     cmd.args = ["-R", s.disk.path(id)]
     let _ = try { std.sys.Process.run(cmd)?.stdout } catch { _ => "" }
 }
 
-fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>, errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) needs { std.sys.Process } {
+fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>, errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) needs { std.sys.Process, WinSys } {
     match msg {
         .Show(tab) => {
             if tab == s.tab || s.leaving > 0 { return }
@@ -299,7 +300,7 @@ fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.C
     }
 }
 
-fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>, errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) -> u8 needs { ui.WindowHost, std.sys.Process } {
+fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>, errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) -> u8 needs { ui.WindowHost, std.sys.Process, WinSys } {
     let r = if shot { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer r.close()
     let last = std.perf.now_ns()
@@ -308,6 +309,7 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
     // A script waits for the first picture unless it starts with `now`.
     let resting = steps.len() == 0 || steps[0] != "now"
     let size = ui.Size { w: s.width, h: s.height }
+    let dressed = false
     sync(mut s, .Swap)
     while r.next(
         mut s,
@@ -324,6 +326,7 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
         { mut s, move m, mut _c => update(mut s, m, jobs, found, asks, readings, errands, outcomes) },
     ) {
         if r.has_open_error(ui.app.MAIN) { return 2u8 }
+        if !dressed { dressed = shot || win_icon() }
         if size.w != s.width || size.h != s.height {
             s.width = size.w
             s.height = size.h
@@ -367,9 +370,9 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, ui.WindowHost } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, ui.WindowHost, WinSys } {
         let args = std.os.args()
-        let s = State { home: std.os.env("HOME") ?? "/Users" }
+        let s = State { home: if std.os.windows() { tidy_path(std.os.env("USERPROFILE") ?? "C:/Users") } else { std.os.env("HOME") ?? "/Users" } }
         s.places = Tree.with_root("Places", .App)
         // How big each starting bubble is. Only for looks, since nothing is measured yet.
         let looks: [u64; 3] = [50, 34, 26]
@@ -383,12 +386,12 @@ pub fn main() -> u8 {
         let asks: std.sync.Channel<bool> = std.sync.Channel.new(0)
         let readings: std.sync.Channel<MemSample> = std.sync.Channel.new(0)
         let shot = args.len() >= 1 && args[0] == "--script"
-        // Blood can't report this setting yet, so ask macOS directly.
-        s.stage.still = !shot && output_of("/usr/bin/defaults", ["read", "com.apple.Accessibility", "ReduceMotionEnabled"]).trim() == "1"
+        // Blood can't report this setting yet, so ask the system directly.
+        s.stage.still = !shot && if std.os.windows() { win_still() } else { output_of("/usr/bin/defaults", ["read", "com.apple.Accessibility", "ReduceMotionEnabled"]).trim() == "1" }
         let rest: u64 = if shot { 1 } else { 0 }
         if args.len() > rest {
             if args[rest] == "memory" { s.tab = .Memory; measure(mut s, asks) }
-            else if args[rest] != "start" { begin_scan(mut s, args[rest], jobs) }
+            else if args[rest] != "start" { begin_scan(mut s, tidy_path(args[rest]), jobs) }
             for i in rest + 1..args.len() { steps.push(args[i].clone()) }
         }
         let errands: std.sync.Channel<Errand> = std.sync.Channel.new(0)

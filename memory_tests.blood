@@ -10,7 +10,7 @@ test "helper processes are grouped under their app" {
     assert m.tree.nodes[foo.to_u64()].size == 320 * mb
     assert m.tree.nodes[foo.to_u64()].count == 2
     assert m.tree.nodes[foo.to_u64()].kind == .App
-    let .Some(mac) = m.tree.child_named(0u32, BACKGROUND) else { assert false; return }
+    let .Some(mac) = m.tree.child_named(0u32, background()) else { assert false; return }
     assert m.tree.nodes[mac.to_u64()].kind == .System
     assert m.tree.nodes[mac.to_u64()].size == mb
     assert m.tree.child_named(0u32, "macOS kernel").is_some()

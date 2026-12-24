@@ -11,9 +11,6 @@ pub struct MemTotals {
     cached: u64 = 0
 }
 
-/// The group for everything macOS runs that has no window.
-pub const BACKGROUND: str = "macOS background"
-
 pub struct MemSample { tree: Tree, totals: MemTotals }
 
 /// `220M` or `1024K+` as bytes.
@@ -55,7 +52,7 @@ pub fn app_of(path: str) -> (str, Kind) {
     for part in path.split("/") {
         if part.ends_with(".app") && part.len() > 4 { return (part[0..part.len() - 4].clone(), kind) }
     }
-    if kind is .System { (BACKGROUND, kind) } else { (last_part(path), kind) }
+    if kind is .System { (background(), kind) } else { (last_part(path), kind) }
 }
 
 /// Builds the tree from the text `top` and `ps` print.
@@ -128,7 +125,8 @@ fn output_of(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
     try { std.sys.Process.run(cmd)?.stdout } catch { _ => "" }
 }
 
-pub fn read_memory() -> MemSample needs { std.sys.Process } {
+pub fn read_memory() -> MemSample needs { std.sys.Process, WinSys } {
+    if std.os.windows() { return read_win_memory() }
     let total = std.num.parse_u64(output_of("/usr/sbin/sysctl", ["-n", "hw.memsize"]).trim()) ?? 0
     let ps = output_of("/bin/ps", ["-axo", "pid=,comm="])
     let top = output_of("/usr/bin/top", ["-l", "1", "-stats", "pid,mem,command"])
@@ -136,7 +134,7 @@ pub fn read_memory() -> MemSample needs { std.sys.Process } {
 }
 
 /// Sends one reading for each `true` it is sent, and returns on `false`.
-pub fn memory_worker(asks: std.sync.Channel<bool>, results: std.sync.Channel<MemSample>) needs { std.sys.Process } {
+pub fn memory_worker(asks: std.sync.Channel<bool>, results: std.sync.Channel<MemSample>) needs { std.sys.Process, WinSys } {
     loop {
         let go = asks.recv() catch { _ => return }
         if !go { return }

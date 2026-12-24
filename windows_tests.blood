@@ -1,0 +1,50 @@
+namespace roomy
+
+fn put(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(((n >> (i * 8)) & 255).to_u8()) } }
+
+test "a Windows listing is read entry by entry" {
+    let raw: Vec<u8> = []
+    put(mut raw, 24, 4); put(mut raw, 1 | (3 << 8), 4); put(mut raw, 0, 8)
+    for c in b"src" { raw.push(c) }
+    put(mut raw, 0, 5)
+    put(mut raw, 32, 4); put(mut raw, 12 << 8, 4); put(mut raw, 4096, 8)
+    for c in b"package.json" { raw.push(c) }
+    put(mut raw, 0, 4)
+    let out = Listing {}
+    let at: u64 = 0
+    while win_entry(raw.view_of(), at) is .Some((next, name, size, dir)) { out.take(name, size, dir); at = next }
+    assert at == 56
+    assert out.items.len() == 1 && out.items[0].name == "src" && out.items[0].dir
+    assert out.small == 4096 && out.small_count == 1
+    assert out.marks == PACKAGE_JSON
+    // A cut-off entry is not read.
+    assert win_entry(raw.view_of()[0..40], 24).is_none()
+}
+
+test "Windows processes are grouped by what the program calls itself" {
+    let m = build_win_memory("16000 9000 3000\n10 500 0 chrome.exe\tGoogle Chrome\n11 700 0 chrome.exe\tGoogle Chrome\n4 90 1 -\tMemory\n5 10 1 svchost.exe\tHost Process\n")
+    assert m.totals == MemTotals { total: 16000, used: 9000, cached: 3000 }
+    let .Some(web) = m.tree.child_named(0u32, "Google Chrome") else { assert false; return }
+    assert m.tree.nodes[web.to_u64()].size == 1200
+    assert m.tree.nodes[web.to_u64()].kids.len() == 2
+    let .Some(rest) = m.tree.child_named(0u32, background()) else { assert false; return }
+    assert m.tree.nodes[rest.to_u64()].size == 100
+    assert m.tree.nodes[rest.to_u64()].kind == .System
+}
+
+test "Windows paths are tidied, and its own folders are left alone" {
+    if !std.os.windows() {
+        assert tidy_path("/a\\b/") == "/a\\b/"
+        return
+    }
+    assert tidy_path("C:\\Users\\me\\") == "C:/Users/me"
+    assert tidy_path("D:") == "D:/" && tidy_path("C:\\") == "C:/"
+    assert shown_path("C:/Users/me") == "C:\\Users\\me"
+    assert is_full("C:/a") && !is_full("C:/") && !is_full("a/b") && !is_full("/a")
+    assert ground_at("C:/Users/me/code") == Ground { project: true, home: true }
+    assert !ground_at("C:/Program Files/nodejs").project
+    let data = ground_at("C:/Users/me/AppData/Local")
+    assert classify("node_modules", "app", "Local", 0, PACKAGE_JSON, data) == .Keep
+    assert classify("npm-cache", "Local", "AppData", 0, 0, data) == .Downloads
+    assert classify("Spotify", "Local", "AppData", 0, 0, data) == .Keep
+}

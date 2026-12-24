@@ -1,0 +1,145 @@
+/// What Roomy needs from Windows. The calls themselves are in windows.c.
+/// Inside Roomy a Windows path is written with forward slashes: `C:/Users/me`.
+namespace roomy
+
+@derive(Copy)
+@repr(C)
+struct WinFlag { on: i32 = 0 }
+
+shareable extern service WinSys {
+    @target(os: "windows")
+    fn dir_open(path: [u8], mut denied: WinFlag) -> u64 = "roomy_win_dir_open";
+    @target(os: "windows")
+    fn dir_read(h: u64, mut buf: [u8]) -> i64 = "roomy_win_dir_read";
+    @target(os: "windows")
+    fn dir_close(h: u64) = "roomy_win_dir_close";
+    @target(os: "windows")
+    fn memory(mut buf: [u8]) -> i64 = "roomy_win_memory";
+    @target(os: "windows")
+    fn recycle(path: [u8]) -> i32 = "roomy_win_recycle";
+    @target(os: "windows")
+    fn reveal(path: [u8]) = "roomy_win_reveal";
+    @target(os: "windows")
+    fn still() -> i32 = "roomy_win_still";
+    @target(os: "windows")
+    fn icon() -> i32 = "roomy_win_icon";
+}
+
+/// Reads one entry of a listing: where the next one starts, the name, the size, and if it's a folder.
+fn win_entry(raw: [u8], at: u64) -> Option<(u64, [u8], u64, bool)> {
+    if at + 16 > raw.len { return .None }
+    let len = std.bytes.load_u32_le(raw, at).to_u64()
+    let kind = std.bytes.load_u32_le(raw, at + 4)
+    let name = (kind >> 8).to_u64()
+    if len < 16 + name || at + len > raw.len { return .None }
+    .Some((at + len, raw[at + 16..at + 16 + name], std.bytes.load_u64_le(raw, at + 8), (kind & 1u32) != 0u32))
+}
+
+/// Puts one entry where it belongs in the listing.
+fn Listing.take(mut out: Listing, raw: [u8], size: u64, dir: bool) {
+    out.marks |= mark_of(raw)
+    let name = std.text.from_utf8_slice(raw) ?? ""
+    if dir { if name.len() > 0 { out.items.push(Found { name, size: 0, dir: true }) } }
+    else if size >= BIG_FILE { out.items.push(Found { name: if name.len() > 0 { name } else { "(unreadable name)" }, size, dir: false }) }
+    else { out.small += size; out.small_count += 1 }
+}
+
+fn win_list(f: Folder) -> Listing needs { WinSys } {
+    let out = Listing { dev: f.dev }
+    if std.os.target() is .Windows {
+        let no = WinFlag {}
+        let h = WinSys.dir_open(f.path, mut no)
+        if h == 0 { out.denied = no.on != 0; return out }
+        // Folders on other disks hang off links, which are never followed, so there is one disk.
+        out.dev = 1
+        let buf = std.bytes.Bytes.zeroed(131072)
+        loop {
+            let room: [u8] = buf.slice_mut(0u64, 131072u64)
+            let n = WinSys.dir_read(h, mut room)
+            if n <= 0 { break }
+            let raw = buf.view_of()[0..n.to_u64()]
+            let at: u64 = 0
+            while win_entry(raw, at) is .Some((next, name, size, dir)) { out.take(name, size, dir); at = next }
+        }
+        WinSys.dir_close(h)
+    }
+    out
+}
+
+/// Builds the memory tree from what windows.c wrote: the totals, then a line per process.
+pub fn build_win_memory(text: str) -> MemSample {
+    let t = Tree.with_root("Everything running", .App)
+    let apps: Map<str, u32> = Map.new()
+    let totals = MemTotals {}
+    let first = true
+    for line in text.lines() {
+        let (a, rest) = split_word(line)
+        let (b, more) = split_word(rest)
+        let (c, names) = split_word(more)
+        if first {
+            totals = MemTotals { total: std.num.parse_u64(a) ?? 0, used: std.num.parse_u64(b) ?? 0, cached: std.num.parse_u64(c) ?? 0 }
+            first = false
+            continue
+        }
+        let at = names.find("\t") catch { _ => continue }
+        let file = names[0..at].clone()
+        let app = names[at + 1..names.len()].clone()
+        let kind: Kind = if c == "1" { .System } else { .App }
+        let group = if c == "1" { background() } else { app.clone() }
+        let parent = apps.get(group) catch { _ => {
+            let id = t.add(0u32, group, kind)
+            apps.insert(group.clone(), id)
+            id
+        } }
+        let id = t.add(parent, "${if file == "-" { app } else { file }} (${a})", .Proc)
+        t.grow(id, std.num.parse_u64(b) ?? 0, 1)
+    }
+    MemSample { tree: move t, totals }
+}
+
+fn read_win_memory() -> MemSample needs { WinSys } {
+    let text = ""
+    if std.os.target() is .Windows {
+        let buf = std.bytes.Bytes.zeroed(1048576)
+        let room: [u8] = buf.slice_mut(0u64, 1048576u64)
+        let n = WinSys.memory(mut room)
+        if n > 0 { text = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "" }
+    }
+    build_win_memory(text)
+}
+
+fn win_recycle(path: str) -> str needs { WinSys } {
+    if std.os.target() is .Windows { if WinSys.recycle(path) == 0 { return "" } }
+    "Windows didn't allow it"
+}
+
+fn win_reveal(path: str) needs { WinSys } { if std.os.target() is .Windows { WinSys.reveal(path) } }
+
+fn win_still() -> bool needs { WinSys } { if std.os.target() is .Windows { WinSys.still() != 0 } else { false } }
+
+/// Gives the window its icon. Returns whether there was a window to give it to.
+fn win_icon() -> bool needs { WinSys } { if std.os.target() is .Windows { WinSys.icon() != 0 } else { true } }
+
+/// A path the way Roomy writes it.
+pub fn tidy_path(path: str) -> str {
+    if !std.os.windows() { return path.clone() }
+    let out = path.replace("\\", "/")
+    // `C:` alone means "where I last was on C", not the top of it.
+    if out.len() == 2 && out.ends_with(":") { out.push("/") }
+    if out.len() > 3 && out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// A path the way people on this computer write it.
+pub fn shown_path(path: str) -> str { if std.os.windows() { path.replace("/", "\\") } else { usual_path(path) } }
+
+/// A full path, not something relative to wherever Roomy was started.
+pub fn is_full(path: str) -> bool {
+    if std.os.windows() { path.len() > 3 && path.byte(1) == ':' && path.byte(2) == '/' } else { path.starts_with("/") }
+}
+
+// Words that differ between the two.
+pub fn system_name() -> str { if std.os.windows() { "Windows" } else { "macOS" } }
+pub fn bin_name() -> str { if std.os.windows() { "Recycle Bin" } else { "Trash" } }
+/// The group for everything the system runs that has no window.
+pub fn background() -> str { if std.os.windows() { "Windows background" } else { "macOS background" } }

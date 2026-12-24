@@ -80,7 +80,7 @@ pub fn mark_of(name: [u8]) -> u32 {
 /// Where a folder is, passed down from its parent.
 @derive(Copy, Eq, Show)
 pub struct Ground {
-    /// Projects can live here. Not in hidden folders, `Library`, installed apps or package managers.
+    /// Projects can live here. Not in hidden folders, `Library`, `AppData`, installed apps or package managers.
     project: bool = true
     /// Inside somebody's home folder.
     home: bool = false
@@ -91,6 +91,9 @@ pub fn Ground.inside(g: Ground, name: str, parent: str, own: u32) -> Ground {
     let shared: [str; 10] = ["Applications", "Library", "System", "node_modules", "site-packages", "Cellar", "homebrew", "opt", "usr", "extensions"]
     let project = g.project && !name.starts_with(".") && !name.ends_with(".app")
     for s in shared { if name == s { project = false } }
+    if std.os.windows() {
+        for s in ["Windows", "Program Files", "Program Files (x86)", "ProgramData", "AppData", "scoop"] { if name == s { project = false } }
+    }
     // Other apps' private data. macOS guards it, and so does Roomy.
     let sealed = name == "Containers" || name == "Group Containers"
     Ground { project: (project || (own & GIT) != 0) && !sealed, home: (g.home || parent == "Users") && !sealed }
@@ -119,6 +122,11 @@ pub fn classify(name: str, parent: str, grand: str, own: u32, beside: u32, g: Gr
     if name == "store" && parent == "pnpm" || name == ".pnpm-store" || name == "cache" && parent == "install" && grand == ".bun" { return .Downloads }
     if name == "mod" && parent == "pkg" && grand == "go" { return .Downloads }
     if name == "huggingface" && parent == ".cache" { return .Models }
+    // Where the same tools keep their downloads on Windows. Other apps' data there is left alone.
+    if parent == "Local" && grand == "AppData" {
+        for tool in ["npm-cache", "go-build", "node-gyp", "ms-playwright"] { if name == tool { return .Downloads } }
+    }
+    if name == "cache" && (parent == "pip" || parent == "uv") && grand == "Local" { return .Downloads }
     if parent == ".cache" || parent == "Caches" && grand == "Library" {
         for tool in ["Homebrew", "pnpm", "Yarn", "pip", "uv", "go-build", "node-gyp", "ms-playwright", "CocoaPods"] { if name == tool { return .Downloads } }
         // macOS looks after its own.
@@ -165,7 +173,7 @@ pub fn split_path(path: str) -> (str, str) {
 }
 
 /// Looks at the real folder once more. The disk may have changed since the scan.
-fn still_fits(path: str, sort: Sort, ground: Ground) -> bool needs { std.os.Libc, walk.DarwinBulkSys } {
+fn still_fits(path: str, sort: Sort, ground: Ground) -> bool needs { std.os.Libc, walk.DarwinBulkSys, WinSys } {
     let (name, up) = split_path(path)
     let (parent, above) = split_path(up)
     let (grand, _rest) = split_path(above)
@@ -176,21 +184,22 @@ fn still_fits(path: str, sort: Sort, ground: Ground) -> bool needs { std.os.Libc
 }
 
 /// Moves folders to the Trash, one at a time. It never deletes anything.
-pub fn trash_worker(errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) needs { std.sys.Process, std.os.Libc, walk.DarwinBulkSys } {
+pub fn trash_worker(errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) needs { std.sys.Process, std.os.Libc, walk.DarwinBulkSys, WinSys } {
     loop {
         let errand = errands.recv() catch { _ => return }
         match move errand {
             .Stop => return
             .Trash { id, scan, path, sort, ground } => {
                 let real = usual_path(path)
-                let problem = if !real.starts_with("/") || !still_fits(real, sort, ground) { "It changed since the scan" } else { to_trash(real) }
+                let problem = if !is_full(real) || !still_fits(real, sort, ground) { "It changed since the scan" } else { to_trash(real) }
                 let _ = outcomes.send(Outcome { id, scan, problem })
             }
         }
     }
 }
 
-fn to_trash(path: str) -> str needs { std.sys.Process } {
+fn to_trash(path: str) -> str needs { std.sys.Process, WinSys } {
+    if std.os.windows() { return win_recycle(path) }
     let cmd = std.sys.command("/usr/bin/trash")
     cmd.args = [path.clone()]
     try {

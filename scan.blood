@@ -45,7 +45,8 @@ pub enum Job {
 struct Folder { id: u32, path: str, dev: u64 }
 
 /// Lists one folder. Folders on another disk, and folders that are only in iCloud, are left out.
-fn list_folder(f: Folder) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
+fn list_folder(f: Folder) -> Listing needs { std.os.Libc, walk.DarwinBulkSys, WinSys } {
+    if std.os.windows() { return win_list(f) }
     let out = Listing { dev: f.dev }
     try {
         let dir = std.os.DirFd.open_dir_nofollow(f.path)?
@@ -90,7 +91,7 @@ fn list_folder(f: Folder) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
 }
 
 /// Waits for scan requests until told to stop. A new request replaces the one in progress.
-pub fn scan_worker(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+pub fn scan_worker(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, WinSys } {
     let next: Option<Job> = .None
     loop {
         let job = match move next {
@@ -106,7 +107,7 @@ pub fn scan_worker(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>
 }
 
 /// Scans everything under `path`. Returns early with the next job if one arrives first.
-fn scan_all(path: str, scan: u64, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>) -> Option<Job> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+fn scan_all(path: str, scan: u64, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>) -> Option<Job> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys, WinSys } {
     let todo: Vec<Folder> = [Folder { id: 0u32, path: path.clone(), dev: 0 }]
     // `apply` adds nodes in the same order, so both sides agree on every id.
     let next_id: u32 = 1u32
@@ -125,7 +126,7 @@ fn scan_all(path: str, scan: u64, jobs: std.sync.Channel<Job>, results: std.sync
                 if seen.insert(link.ino) { l.small += link.size; l.small_count += 1 }
             }
             for item in l.items {
-                if item.dir { todo.push(Folder { id: next_id, path: std.path.join(batch[i].path, item.name), dev: l.dev }) }
+                if item.dir { todo.push(Folder { id: next_id, path: if batch[i].path.ends_with("/") { "${batch[i].path}${item.name}" } else { "${batch[i].path}/${item.name}" }, dev: l.dev }) }
                 next_id += 1u32
             }
             if l.small > 0 { next_id += 1u32 }

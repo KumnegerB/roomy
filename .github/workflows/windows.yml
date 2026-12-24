@@ -1,0 +1,79 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, windows]
+    paths: ["**.blood", "windows.c", "build-windows.ps1", "package.lock", "icon/**", ".github/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_SHA256: 52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Get Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          gh release download "v$env:BLOOD_VERSION" -R anomalyco/blood -p $zip -D $env:RUNNER_TEMP
+          if ((Get-FileHash "$env:RUNNER_TEMP/$zip" -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw 'Unexpected download' }
+          Expand-Archive "$env:RUNNER_TEMP/$zip" C:/blood
+          $exe = Get-ChildItem C:/blood -Recurse -Filter blood.exe | Select-Object -First 1
+          $exe.DirectoryName | Out-File $env:GITHUB_PATH -Append
+          & $exe.FullName --version
+
+      - name: Set up the Visual Studio tools
+        run: |
+          $vs = & "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $before = $env:PATH -split ';'
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          $env:PATH -split ';' | Where-Object { $_ -and $_ -notin $before } | Out-File $env:GITHUB_PATH -Append
+          foreach ($v in 'INCLUDE', 'LIB', 'LIBPATH') { "$v=$([Environment]::GetEnvironmentVariable($v))" | Out-File $env:GITHUB_ENV -Append }
+          'C:/Program Files/LLVM/bin' | Out-File $env:GITHUB_PATH -Append
+
+      # package.lock is for the version of Blood the Mac app is built with.
+      - name: Check
+        run: |
+          clang --version
+          blood pkg update
+          blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: |
+          ./build-windows.ps1
+          dumpbin /nologo /dependents /headers Roomy.exe | Select-String 'dll|subsystem|size of image'
+
+      - name: Try it
+        run: ./.github/try-windows.ps1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: roomy-windows
+          path: |
+            Roomy.exe
+            shots/
+          if-no-files-found: ignore

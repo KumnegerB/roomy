@@ -87,6 +87,7 @@ pub const PLACE_NAMES: [str; 3] = ["Home folder", "Everything", "Applications"]
 const PLACE_NOTES: [str; 3] = ["your own files", "the whole disk", "installed apps"]
 
 pub fn place_path(home: str, i: u64) -> str {
+    if std.os.windows() { return if i == 0 { home.clone() } else if i == 1 { "C:/" } else { "C:/Program Files" } }
     if i == 0 { home.clone() } else if i == 1 { "/System/Volumes/Data" } else { "/Applications" }
 }
 
@@ -243,7 +244,7 @@ fn draw_header(s: State, mut v: ui.View<Msg>) {
         v.space()
         if s.tab is .Disk && !s.starting() {
             v.text("status", if s.scanning { "Scanning…" } else { "${commas(it_count(s))} files" }, muted)
-            ui.kit.icon_button(mut v, "reveal", "Show in Finder", "folder", .Md, .Ghost, .Dark, .Reveal)
+            ui.kit.icon_button(mut v, "reveal", if std.os.windows() { "Show in Explorer" } else { "Show in Finder" }, "folder", .Md, .Ghost, .Dark, .Reveal)
             ui.kit.icon_button(mut v, "again", "Scan again", "arrow.clockwise", .Md, .Ghost, .Dark, .Rescan)
             ui.kit.icon_button(mut v, "places", "Choose another place", "square.grid.2x2", .Md, .Ghost, .Dark, .Places)
         }
@@ -258,7 +259,7 @@ fn draw_welcome(s: State, mut v: ui.View<Msg>) {
         v.text("title", "What's using your space?", title)
         v.text("sub", "Pick a bubble. You can throw them around too.", muted)
         v.space()
-        v.text("note", "Roomy only reads names and sizes. macOS may ask before it can look in some folders.", muted)
+        v.text("note", if std.os.windows() { "Roomy only reads names and sizes. Windows keeps a few folders to itself." } else { "Roomy only reads names and sizes. macOS may ask before it can look in some folders." }, muted)
     }
 }
 
@@ -324,7 +325,7 @@ fn draw_rows(s: State, tree: Tree, at: u32, mut v: ui.View<Msg>) {
     let name_font = ui.Font.sized(12.5, ui.FACE_REGULAR)
     v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if ranked.len() == 0 {
-            let why = if tree.nodes[at.to_u64()].denied { "macOS didn't allow Roomy to look in here" } else if s.scanning { "Scanning…" } else { "Nothing to show here" }
+            let why = if tree.nodes[at.to_u64()].denied { "${system_name()} didn't allow Roomy to look in here" } else if s.scanning { "Scanning…" } else { "Nothing to show here" }
             v.text("none", why, v.style(ui.Style { color: .Some(t.subtle), pad: ui.Insets.xy(10.0, 8.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
         }
         let shown: u64 = if ranked.len() > 80 { 80 } else { ranked.len() }
@@ -388,7 +389,7 @@ fn draw_path(s: State, mut v: ui.View<Msg>) {
                     legend(mut v, "Can be rebuilt", ORANGE)
                 } else {
                     legend(mut v, "Apps", BLUE)
-                    legend(mut v, "macOS", TEAL)
+                    legend(mut v, system_name(), TEAL)
                 }
             }
         }
@@ -432,7 +433,7 @@ fn draw_tip(s: State, mut v: ui.View<Msg>) {
         let n = s.disk.nodes[it.node.to_u64()]
         if n.sort != .Keep { line = "${line}  ·  ${n.sort.remedy()}" } else if n.junk > 0 && !n.tint { line = "${line}  ·  ${human(n.junk, 1000)} can be rebuilt" }
     }
-    let place = if disk && it.node != NO_NODE && it.node.to_u64() < s.disk.nodes.len() { tail_clip(s.disk.path(s.disk.nodes[it.node.to_u64()].parent), 44) } else { "" }
+    let place = if disk && it.node != NO_NODE && it.node.to_u64() < s.disk.nodes.len() { tail_clip(shown_path(s.disk.path(s.disk.nodes[it.node.to_u64()].parent)), 44) } else { "" }
     let name = clip(it.name, 44)
     let w = large(v.measure_text(name, head_font), large(v.measure_text(line, foot_font), v.measure_text(place, foot_font))) + 26.0
     let h: f32 = if place.len() > 0 { 68.0 } else { 50.0 }
@@ -532,7 +533,7 @@ fn draw_clean(s: State, mut v: ui.View<Msg>) {
         v.col("clean-panel", ui.Box { w: .Fixed(LIST_W), h: .Fixed(tall), style: v.style(ui.Style { fade_enter: true, clip_children: true, ..glass(18.0) }), pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 2.0 } }) { mut v =>
             v.col("sum", ui.Box { gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 10.0 } }) { mut v =>
                 v.row("top", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
-                    v.text("name", if s.review { "Move to the Trash?" } else { "Can be rebuilt" }, title)
+                    v.text("name", if s.review { "Move to the ${bin_name()}?" } else { "Can be rebuilt" }, title)
                     v.space()
                     if s.leaving == 0 { small_button(mut v, "back", if s.review { "Back" } else { "Done" }, if s.review { .Review(false) } else { .Clean(false) }) }
                 }
@@ -542,7 +543,7 @@ fn draw_clean(s: State, mut v: ui.View<Msg>) {
             }
             if s.review { draw_review(s, mut v) } else { draw_finds(s, mut v) }
             if s.review {
-                v.text("safe", if s.leaving > 0 { "Moving, ${s.leaving} to go…" } else { "Kept there until you empty the Trash." }, quiet)
+                v.text("safe", if s.leaving > 0 { "Moving, ${s.leaving} to go…" } else { "Kept there until you empty the ${bin_name()}." }, quiet)
                 big_button(mut v, "move", if s.picks.len() == 1 { "Move 1 folder" } else { "Move ${s.picks.len()} folders" }, human(s.picked_size(), 1000), s.leaving == 0, .Move)
             } else {
                 v.text("hint", if s.scanning { "Still scanning…" } else if s.news.len() > 0 && s.picks.len() == 0 { s.news } else { "Tick what you don't need right now." }, quiet)
@@ -645,7 +646,7 @@ fn draw_review(s: State, mut v: ui.View<Msg>) {
                     v.space()
                     v.text("size", human(node.size, 1000), amount)
                 }
-                v.text("path", tail_clip(usual_path(s.disk.path(node.parent)), 40), foot)
+                v.text("path", tail_clip(shown_path(s.disk.path(node.parent)), 40), foot)
                 v.text("remedy", node.sort.remedy(), v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0xffb574u32)) }))
             }
         }
