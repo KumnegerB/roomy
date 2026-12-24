@@ -46,10 +46,11 @@ Run @(
     "$top still rest click:379,27 rest wait:20 blocks.png"
     "$top still rest click:519,27 rest wait:20 city.png"
     "$top still rest click:449,27 rest wait:20 bubbles.png"
+    '"C:\Program Files" still rest wait:20 big.png'
 )
 
 # Tick two folders, review them, and move them to the Recycle Bin.
-Run @("$top still rest click:1030,150 rest wait:20 clean.png click:1030,395 click:1030,439 rest click:1030,716 rest wait:20 review.png click:1030,342 rest wait:20 moved.png")
+Run @("$top still rest click:1030,150 rest wait:20 clean.png click:1030,336 click:1030,380 rest wait:20 ticked.png click:1030,562 rest wait:20 review.png click:1030,332 rest wait:20 moved.png")
 Write-Host "Oddly named programs that really run here: $((Get-Process | Where-Object Name -match '\.exe\d' | ForEach-Object Name) -join ', ')"
 $bin = @((New-Object -ComObject Shell.Application).Namespace(10).Items() | ForEach-Object { $_.Name })
 Write-Host "In the Recycle Bin: $($bin -join ', ')"

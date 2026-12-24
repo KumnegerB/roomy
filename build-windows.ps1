@@ -19,6 +19,13 @@ $jobs = foreach ($line in $manifest) {
     elseif ($line -match '^native-src: ([^ ]+) [0-9]') { [pscustomobject]@{ Src = $Matches[1]; Flags = $flags } }
     elseif ($line -match '^([0-9]{4}-[^ ]+\.ll) [0-9]') { [pscustomobject]@{ Src = $Matches[1]; Flags = $irFlags } }
 }
+# Blood's `ui` draws at most 4096 triangles a frame on Windows and leaves out the rest, with no error.
+# A real folder in Roomy needs about 14,000.
+$limit = '#define MAX_TRIS           4096u'
+$drawing = @($jobs | Where-Object Src -like '*d3d12_win.c')
+if ($drawing.Count -ne 1 -or -not (Get-Content "$ir/$($drawing[0].Src)" -Raw).Contains($limit)) { throw 'The triangle limit is not where it used to be in Blood''s ui library' }
+$source = "$ir/$($drawing[0].Src)"
+(Get-Content $source -Raw).Replace($limit, '#define MAX_TRIS           65536u') | Set-Content $source -NoNewline
 New-Item -ItemType Directory "$ir/obj" | Out-Null
 $objs = $jobs | ForEach-Object -ThrottleLimit ([Environment]::ProcessorCount) -Parallel {
     $ErrorActionPreference = 'Stop'
