@@ -279,6 +279,14 @@ fn beads(st: Stage, mut out: Vec<ui.engine.TriInst>) {
     }
 }
 
+/// An item's fill right now, turned down when something else matters more.
+fn fill_now(st: Stage, it: Item) -> ui.Color {
+    let fill = ui.Color { r: it.p[RED].x, g: it.p[GREEN].x, b: it.p[BLUE_].x, a: 1.0 }
+    // While cleaning up, whatever stays is only a quiet outline of itself.
+    if !it.tint && it.depth > 0 { fill = ui.Color.over_srgb(fill, rgb(0x1a1c24u32), st.clean.x * 0.82 * (1.0 - it.hot.x * 0.5)) }
+    ui.Color.over_srgb(fill, rgb(BACK), st.dim_of(it))
+}
+
 fn ribbon(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
     let n = steps_for(st, it)
     let mx = st.mid_x()
@@ -289,11 +297,8 @@ fn ribbon(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
     let hot = it.hot.x
     let held = st.pressed == .Some(it.key)
     let squeeze: f32 = if held { 0.35 } else { 1.0 }
-    let fill = ui.Color { r: it.p[RED].x, g: it.p[GREEN].x, b: it.p[BLUE_].x, a: 1.0 }
-    // While cleaning up, whatever stays is only a quiet outline of itself.
-    if !it.tint && it.depth > 0 { fill = ui.Color.over_srgb(fill, rgb(0x1a1c24u32), st.clean.x * 0.82 * (1.0 - hot * 0.5)) }
+    let fill = fill_now(st, it)
     let dim = st.dim_of(it)
-    fill = ui.Color.over_srgb(fill, rgb(BACK), dim)
     let white = rgb(0xffffffu32)
     let black = rgb(0x000000u32)
     let core = it.depth == 0
@@ -416,24 +421,28 @@ fn mesh(s: State) -> Vec<ui.engine.TriInst> {
             if it.depth > 0 && it.hot.x > 0.01 {
                 let (x, y) = middle(st, it)
                 let r = if st.form is .Bubbles { it.p[CR].x * 1.7 + 30.0 } else { reach * 0.75 }
-                glow(mut out, x, y, r, rgb(it.ink), it.hot.x * (0.55 - st.clean.x * 0.2))
+                glow(mut out, x, y, r, rgb(it.ink), it.hot.x * (0.55 - st.clean.x * 0.2) * (1.0 - st.rise.x * 0.55))
             }
         }
     }
+    // The city takes over while the flat blocks fade out on top of it.
+    let flat = 1.0 - within(st.rise.x * 7.0, 0.0, 1.0)
+    if st.rise.x > 0.0 { draw_city(s, mut out) }
+    if flat <= 0.0 { beads(st, mut out); return out }
     // While cleaning up, light spills out from behind everything that can go.
     if st.clean.x > 0.01 {
         for it in st.items {
             if !it.tint || it.depth == 0 || it.alpha.x < 0.1 || st.halo_of(it) < 8.0 { continue }
             let (x, y) = middle(st, it)
-            glow(mut out, x, y, st.halo_of(it), rgb(MOLTEN), st.clean.x * it.alpha.x * (if it.picked { 0.55 } else { 0.30 }) * (1.0 - st.mix[1].x * 0.45) * (1.0 - st.dim_of(it)))
+            glow(mut out, x, y, st.halo_of(it), rgb(MOLTEN), st.clean.x * it.alpha.x * (if it.picked { 0.55 } else { 0.30 }) * flat * (1.0 - st.mix[1].x * 0.45) * (1.0 - st.dim_of(it)))
         }
     }
     for hot in 0..2 {
         for it in st.items {
             // The hovered shape is lifted over its neighbors.
-            let top = it.hot.x > 0.6 && st.hover == .Some(it.key) && !(st.form is .Blocks)
+            let top = it.hot.x > 0.6 && st.hover == .Some(it.key) && st.posed != 1
             if top != (hot == 1) { continue }
-            let alpha = within(it.alpha.x, 0.0, 1.0)
+            let alpha = within(it.alpha.x, 0.0, 1.0) * flat
             if alpha <= 0.004 { continue }
             ribbon(st, it, alpha, mut out)
             if it.depth == 0 { flask(st, it, alpha * within(st.mix[0].x * 4.0 - 3.0, 0.0, 1.0), mut out) } else { liquid(st, it, alpha, mut out) }
@@ -455,6 +464,10 @@ fn Stage.halo_of(st: Stage, it: Item) -> f32 {
 
 /// The middle of an item as drawn right now.
 fn middle(st: Stage, it: Item) -> (f32, f32) {
+    if st.rise.x > 0.5 {
+        let p = st.lens().put(it.p[BX].x + it.p[BW].x * 0.5 - st.mid_x(), it.stand.x + it.tall.x, it.p[BY].x + it.p[BH].x * 0.5 - st.mid_y())
+        return (p.x, p.y)
+    }
     let r = (it.p[R0].x + it.p[R1].x) * 0.5
     let (s, c) = std.f32.sin_cos(it.p[A0].x + it.p[DA].x * 0.5)
     let core = it.depth == 0
@@ -492,6 +505,7 @@ fn draw_labels(s: State, mut v: ui.View<Msg>) {
     let step = s.step()
     let f = st.form.index()
     // Words wait until the shapes have nearly arrived.
+    if st.rise.x > 0.02 { if st.form is .City { draw_tags(s, mut v) } ; return }
     let here = within(st.mix[f].x * 12.0 - 11.0, 0.0, 1.0)
     if here <= 0.0 { return }
     for it in st.items {
@@ -500,6 +514,7 @@ fn draw_labels(s: State, mut v: ui.View<Msg>) {
         let alpha = here * within(it.alpha.x * 2.0 - 1.0, 0.0, 1.0) * quiet
         if alpha < 0.02 { continue }
         match st.form {
+            .City => {}
             .Blocks => {
                 let w = small(it.p[BW].to, it.p[BW].x) - 20.0
                 let h = small(it.p[BH].to, it.p[BH].x)

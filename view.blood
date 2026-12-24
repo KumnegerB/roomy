@@ -14,6 +14,8 @@ pub enum Msg {
     Up
     /// The pointer over the stage.
     Point { what: Touch, x: f32, y: f32 }
+    /// Scrolling over the stage.
+    Wheel { dx: f32, dy: f32 }
     /// The pointer over a row in the side panel.
     Over(u64)
     Off
@@ -190,6 +192,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 49u32 }, ui.Mods {}, .Shape(.Rings))
     v.key(.Char { ch: 50u32 }, ui.Mods {}, .Shape(.Blocks))
     v.key(.Char { ch: 51u32 }, ui.Mods {}, .Shape(.Bubbles))
+    v.key(.Char { ch: 52u32 }, ui.Mods {}, .Shape(.City))
     let page = v.style(ui.Style { bg: .Some(rgb(BACK)) })
     v.stack("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
         v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -200,6 +203,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Down { button, clicks: _ } => if button is .Left { .Send(.Point { what: .Down, x: e.x, y: e.y }) } else { .Pass }
                 .Move => .Send(.Point { what: .Move, x: e.x, y: e.y })
                 .Up { button: _ } => .Send(.Point { what: .Up, x: e.x, y: e.y })
+                .Wheel { dx, dy, precise } => if s.stage.form is .City { .Send(.Wheel { dx: if precise { dx } else { dx * 14.0 }, dy: if precise { dy } else { dy * 14.0 } }) } else { .Pass }
                 .Leave | .Cancel => .Send(.Point { what: .Leave, x: 0.0, y: 0.0 })
                 _ => .Pass
             }
@@ -233,7 +237,7 @@ fn draw_header(s: State, mut v: ui.View<Msg>) {
         }
         if !s.starting() {
             v.row("forms-glass", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { fade_enter: true, ..glass(11.0) }), pad: ui.Insets.all(2.0) }) { mut v =>
-                ui.kit.segments(mut v, "forms", ["Rings", "Blocks", "Bubbles"], s.stage.form.index(), 220.0, .Dark, { i => .Shape(if i == 0 { .Rings } else if i == 1 { .Blocks } else { .Bubbles }) })
+                ui.kit.segments(mut v, "forms", ["Rings", "Blocks", "Bubbles", "3D"], if s.stage.form is .City { 3 } else { s.stage.form.index() }, 280.0, .Dark, { i => .Shape(if i == 0 { .Rings } else if i == 1 { .Blocks } else if i == 2 { .Bubbles } else { .City }) })
             }
         }
         v.space()
@@ -375,12 +379,17 @@ fn draw_path(s: State, mut v: ui.View<Msg>) {
                 if disk { draw_steps(s, s.disk, s.disk_at, mut v) } else { draw_steps(s, s.mem, s.mem_at, mut v) }
             }
             v.space()
-            if disk {
-                legend(mut v, "Files", BLUE)
-                legend(mut v, "Can be rebuilt", ORANGE)
-            } else {
-                legend(mut v, "Apps", BLUE)
-                legend(mut v, "macOS", TEAL)
+            // A city seen from close by reaches behind the legend.
+            let close = within((s.stage.near.x - 1.0) * 5.0, 0.0, 1.0) * s.stage.rise.x
+            let plate = v.style(ui.Style { radius: 13.0, bg: .Some(ui.Color.from_rgb(0x10131bu32, 0.86 * close)) })
+            v.row("legend", ui.Box { w: .Hug, h: .Fixed(26.0), gap: 14.0, align: .Center, style: plate, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                if disk {
+                    legend(mut v, "Files", BLUE)
+                    legend(mut v, "Can be rebuilt", ORANGE)
+                } else {
+                    legend(mut v, "Apps", BLUE)
+                    legend(mut v, "macOS", TEAL)
+                }
             }
         }
     }
@@ -408,7 +417,7 @@ fn draw_steps(s: State, tree: Tree, at: u32, mut v: ui.View<Msg>) {
 /// A small card that trails the pointer and names what is under it.
 fn draw_tip(s: State, mut v: ui.View<Msg>) {
     let st = s.stage
-    if st.px < 0.0 || st.held.is_some() { return }
+    if st.px < 0.0 || st.held.is_some() || (st.down && st.dragged) { return }
     let .Some(key) = st.hover else { return }
     let .Some(i) = st.item(key) else { return }
     let it = st.items[i]

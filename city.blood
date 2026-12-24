@@ -1,0 +1,448 @@
+/// The 3D view: the blocks tip back and grow into a city. A folder is a terrace with its contents
+/// standing on it, a file is a tower (the bigger, the taller), and whatever can be cleaned up is an
+/// open glass tank. Drag to turn it.
+///
+/// There is no depth buffer here, so everything is drawn back to front. That order always exists:
+/// blocks never overlap on the ground, and what stands on a terrace stays inside its edges.
+namespace roomy
+
+/// How far the eye is from the middle of the city, in points.
+const FAR: f32 = 1700.0
+const FLOOR: f32 = 16.0
+const TERRACE: f32 = 12.0
+
+/// Turns places in the city into places on screen. `y` is up, and `x` and `z` are the ground,
+/// measured from the middle.
+@derive(Copy)
+pub struct Lens {
+    mx: f32, my: f32
+    sin_y: f32, cos_y: f32, sin_p: f32, cos_p: f32
+    zoom: f32 = 1.0
+    /// What lands in the middle of the picture, and where that is.
+    ox: f32 = 0.0, oy: f32 = 0.0
+    cx: f32 = 0.0, cy: f32 = 0.0
+    /// Where the eye stands on the ground plan.
+    ex: f32 = 0.0, ez: f32 = 0.0
+}
+
+pub fn Lens.put(l: Lens, x: f32, y: f32, z: f32) -> Pt {
+    let rx = x * l.cos_y - z * l.sin_y
+    let rz = x * l.sin_y + z * l.cos_y
+    let d = rz * l.cos_p + y * l.sin_p
+    let k = FAR / large(FAR - d, FAR * 0.3) * l.zoom
+    Pt { x: l.cx + rx * k - l.ox * l.zoom, y: l.cy + (rz * l.sin_p - y * l.cos_p) * k - l.oy * l.zoom }
+}
+
+/// The view for how far the city has risen: straight down at 0, which is exactly the flat picture.
+pub fn Stage.lens(st: Stage) -> Lens {
+    let up = smooth(st.rise.x)
+    let (sin_y, cos_y) = std.f32.sin_cos(st.yaw * up)
+    let (sin_p, cos_p) = std.f32.sin_cos(PI * 0.5 + (st.pitch - PI * 0.5) * up)
+    let l = Lens { mx: st.mid_x(), my: st.mid_y(), sin_y, cos_y, sin_p, cos_p }
+    l.ex = FAR * cos_p * sin_y
+    l.ez = FAR * cos_p * cos_y
+    // Fit the whole city in the picture from any side.
+    let (x0, x1, y0, y1) = (1.0e9f32, -1.0e9f32, 1.0e9f32, -1.0e9f32)
+    let w = st.area.w * 0.5 + 12.0 * up
+    let h = st.area.h * 0.5 + 12.0 * up
+    let top: f32 = 30.0
+    for it in st.items { if it.live { top = large(top, it.stand.x + it.tall.x) } }
+    for c in 0..8 {
+        let p = l.put(if c % 2 == 0 { -w } else { w }, if c < 4 { -FLOOR * up } else { top * up }, if c / 2 % 2 == 0 { -h } else { h })
+        x0 = small(x0, p.x); x1 = large(x1, p.x); y0 = small(y0, p.y); y1 = large(y1, p.y)
+    }
+    l.zoom = small(st.area.w / large(x1 - x0, 1.0), st.area.h / large(y1 - y0, 1.0)) * (1.0 + (st.near.x - 1.0) * up)
+    l.ox = (x0 + x1) * 0.5
+    l.oy = (y0 + y1) * 0.5
+    l.cx = l.mx
+    l.cy = l.my
+    l
+}
+
+fn smooth(t: f32) -> f32 { let x = within(t, 0.0, 1.0); x * x * (3.0 - 2.0 * x) }
+
+/// One block in the city, with its place on the ground and how high it stands.
+@derive(Copy)
+pub struct Tower {
+    /// The item, and the top-level item it belongs to.
+    i: u64, head: u64
+    x0: f32, x1: f32, z0: f32, z1: f32
+    low: f32, high: f32
+}
+
+/// How far the part of the city at `it` has risen. It starts in the middle and runs outward.
+fn risen(st: Stage, it: Item) -> f32 {
+    let dx = (it.p[BX].to + it.p[BW].to * 0.5 - st.mid_x()) / large(st.area.w * 0.5, 1.0)
+    let dy = (it.p[BY].to + it.p[BH].to * 0.5 - st.mid_y()) / large(st.area.h * 0.5, 1.0)
+    let away = small(std.f32.sqrt(dx * dx + dy * dy), 1.4)
+    let t = within(st.rise.x * 1.7 - away * 0.5, 0.0, 1.0)
+    // A little too high, then back.
+    smooth(t) + std.f32.sin(t * PI) * 0.16
+}
+
+fn tower_of(st: Stage, i: u64, head: u64, up: f32) -> Tower {
+    let it = st.items[i]
+    let gap: f32 = 1.5
+    let grow = if it.holds { 0.0 } else { it.hot.x * (if st.pressed == .Some(it.key) { 3.0 } else { 9.0 }) }
+    let low = it.stand.x * up
+    Tower {
+        i, head
+        x0: it.p[BX].x + gap - st.mid_x(), x1: it.p[BX].x + large(it.p[BW].x - gap, gap) - st.mid_x()
+        z0: it.p[BY].x + gap - st.mid_y(), z1: it.p[BY].x + large(it.p[BH].x - gap, gap) - st.mid_y()
+        low, high: low + (it.tall.x + grow) * up
+    }
+}
+
+/// Whether `a` has to be drawn before `b`, because `b` stands between it and the eye.
+fn behind(a: Tower, b: Tower, l: Lens) -> bool {
+    let b_near = false
+    let a_near = false
+    let slack: f32 = 0.5
+    if a.x1 <= b.x0 + slack { if l.ex > b.x0 { b_near = true } else if l.ex < a.x1 { a_near = true } }
+    else if b.x1 <= a.x0 + slack { if l.ex < b.x1 { b_near = true } else if l.ex > a.x0 { a_near = true } }
+    if a.z1 <= b.z0 + slack { if l.ez > b.z0 { b_near = true } else if l.ez < a.z1 { a_near = true } }
+    else if b.z1 <= a.z0 + slack { if l.ez < b.z1 { b_near = true } else if l.ez > a.z0 { a_near = true } }
+    // Two walls that disagree mean neither can hide the other.
+    b_near && !a_near
+}
+
+/// Every tower, back to front.
+pub fn Stage.city(st: Stage, l: Lens) -> Vec<Tower> {
+    let out: Vec<Tower> = []
+    let where_is: Map<u64, u64> = Map.new()
+    let kids: Vec<Vec<u64>> = []
+    let first: Vec<u64> = []
+    for i in 0..st.items.len() {
+        kids.push(Vec.new<u64>())
+        let it = st.items[i]
+        if it.depth == 0 || it.alpha.x < 0.01 || it.wait > 0.0 { continue }
+        where_is.insert(it.key, i)
+        let up = where_is.get(it.up) catch { _ => NOWHERE }
+        if up == NOWHERE || it.depth == 1 { first.push(i) } else { kids[up].push(i) }
+    }
+    place_row(st, l, first, kids, NOWHERE, 0.0, 0, mut out)
+    out
+}
+
+fn place_row(st: Stage, l: Lens, row: Vec<u64>, kids: Vec<Vec<u64>>, head: u64, up: f32, deep: u64, mut out: Vec<Tower>) {
+    if row.len() == 0 || deep > 8 { return }
+    let left: Vec<Tower> = []
+    for i in row { left.push(if head == NOWHERE { tower_of(st, i, i, risen(st, st.items[i])) } else { tower_of(st, i, head, up) }) }
+    // Far ones first is almost always right already.
+    left.sort_by { (a: Tower, b: Tower) -> std.Ordering =>
+        let da = (a.x0 + a.x1) * l.sin_y + (a.z0 + a.z1) * l.cos_y
+        let db = (b.x0 + b.x1) * l.sin_y + (b.z0 + b.z1) * l.cos_y
+        if da < db { std.Ordering.Less } else if da > db { std.Ordering.Greater } else { a.i.cmp(b.i) }
+    }
+    while left.len() > 0 {
+        let pick: u64 = 0
+        for n in 0..left.len() {
+            let free = true
+            for m in 0..left.len() { if m != n && behind(left[m], left[n], l) { free = false; break } }
+            if free { pick = n; break }
+        }
+        let t = left[pick]
+        let _ = left.try_remove(pick)
+        out.push(t)
+        if kids[t.i].len() > 0 { place_row(st, l, kids[t.i], kids, t.head, if head == NOWHERE { risen(st, st.items[t.i]) } else { up }, deep + 1, mut out) }
+    }
+}
+
+/// The four walls: from corner to corner, and which way each one faces. Going around like this
+/// keeps the outside on the same side.
+fn wall(t: Tower, n: u64) -> (f32, f32, f32, f32) {
+    if n == 0 { (t.x0, t.z1, t.x1, t.z1) } else if n == 1 { (t.x1, t.z1, t.x1, t.z0) } else if n == 2 { (t.x1, t.z0, t.x0, t.z0) } else { (t.x0, t.z0, t.x0, t.z1) }
+}
+
+fn faces_eye(t: Tower, n: u64, l: Lens) -> bool {
+    if n == 0 { l.ez > t.z1 } else if n == 1 { l.ex > t.x1 } else if n == 2 { l.ez < t.z0 } else { l.ex < t.x0 }
+}
+
+/// How much light a wall gets. The light comes over the left shoulder and turns with the eye, so
+/// the city never shows its dark side.
+fn light_on(n: u64, l: Lens) -> f32 {
+    let (nx, nz) = if n == 0 { (0.0f32, 1.0f32) } else if n == 1 { (1.0f32, 0.0f32) } else if n == 2 { (0.0f32, -1.0f32) } else { (-1.0f32, 0.0f32) }
+    let rx = nx * l.cos_y - nz * l.sin_y
+    let rz = nx * l.sin_y + nz * l.cos_y
+    within(0.42 + rz * 0.20 - rx * 0.26, 0.10, 0.85)
+}
+
+@derive(Copy)
+struct Soft { ab: bool, bc: bool, cd: bool, da: bool }
+
+/// A four-cornered face. Only edges marked soft are smoothed: a smoothed seam between two faces
+/// would let the background through.
+fn face(mut out: Vec<ui.engine.TriInst>, a: Pt, b: Pt, c: Pt, d: Pt, ia: ui.Color, ib: ui.Color, ic: ui.Color, id: ui.Color, alpha: f32, soft: Soft) {
+    tri(mut out, a, b, c, ia, ib, ic, alpha, (if soft.ab { 0u32 } else { SHARP_AB }) | (if soft.bc { 0u32 } else { SHARP_BC }) | SHARP_CA)
+    tri(mut out, a, c, d, ia, ic, id, alpha, SHARP_AB | (if soft.cd { 0u32 } else { SHARP_BC }) | (if soft.da { 0u32 } else { SHARP_CA }))
+}
+
+fn line(mut out: Vec<ui.engine.TriInst>, a: Pt, b: Pt, w: f32, ink: ui.Color, alpha: f32) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.5 { return }
+    let nx = -dy / len * w * 0.5
+    let ny = dx / len * w * 0.5
+    let soft = Soft { ab: true, bc: false, cd: true, da: false }
+    face(mut out, Pt { x: a.x + nx, y: a.y + ny }, Pt { x: b.x + nx, y: b.y + ny }, Pt { x: b.x - nx, y: b.y - ny }, Pt { x: a.x - nx, y: a.y - ny }, ink, ink, ink, ink, alpha, soft)
+}
+
+/// Fills in the outside walls that can be seen.
+fn walls(mut out: Vec<ui.engine.TriInst>, t: Tower, l: Lens, ink: ui.Color, alpha: f32) {
+    let black = rgb(0x05060au32)
+    for n in 0..4 {
+        if !faces_eye(t, n, l) { continue }
+        let (ax, az, bx, bz) = wall(t, n)
+        let dark = 1.0 - light_on(n, l)
+        let hi = ui.Color.over_srgb(ink, black, dark * 0.62)
+        let lo = ui.Color.over_srgb(ink, black, small(dark * 0.62 + 0.26, 0.9))
+        let soft = Soft { ab: false, bc: !faces_eye(t, (n + 1) % 4, l), cd: true, da: !faces_eye(t, (n + 3) % 4, l) }
+        face(mut out, l.put(ax, t.high, az), l.put(bx, t.high, bz), l.put(bx, t.low, bz), l.put(ax, t.low, az), hi, hi, lo, lo, alpha, soft)
+    }
+}
+
+/// A bright line around the top, brightest where it faces the eye.
+fn rims(mut out: Vec<ui.engine.TriInst>, t: Tower, l: Lens, strength: f32, alpha: f32) {
+    let white = rgb(0xffffffu32)
+    for n in 0..4 {
+        let (ax, az, bx, bz) = wall(t, n)
+        let near = faces_eye(t, n, l)
+        line(mut out, l.put(ax, t.high, az), l.put(bx, t.high, bz), if strength > 0.8 { 2.0 } else { 1.3 }, white.with_alpha(small(strength * (if near { 1.0 } else { 0.55 }), 1.0)), alpha)
+    }
+}
+
+fn lid(mut out: Vec<ui.engine.TriInst>, t: Tower, l: Lens, ink: ui.Color, alpha: f32) {
+    let far = ui.Color.over_srgb(ink, rgb(0x05060au32), 0.12)
+    let soft = Soft { ab: !faces_eye(t, 0, l), bc: !faces_eye(t, 1, l), cd: !faces_eye(t, 2, l), da: !faces_eye(t, 3, l) }
+    face(mut out, l.put(t.x0, t.high, t.z1), l.put(t.x1, t.high, t.z1), l.put(t.x1, t.high, t.z0), l.put(t.x0, t.high, t.z0), ink, ink, far, far, alpha, soft)
+}
+
+@derive(Copy)
+struct Pool { level: f32, run: f32, high: f32 }
+
+/// How high the liquid stands at one spot. It never leaves its tank.
+fn surface(st: Stage, it: Item, t: Tower, q: Pool, x: f32, z: f32) -> f32 {
+    within(q.level + wave(st, it, ((x - t.x0) + (z - t.z0) * 0.6) / large(q.run, 1.0), q.run, q.high * 2.0), t.low + 0.5, large(t.high - 0.8, t.low + 0.5))
+}
+
+/// The colour of the surface at one spot: lighter away from the eye, and where a wave tips up.
+fn sheen(inks: [ui.Color; 4], t: Tower, q: Pool, l: Lens, x: f32, y: f32, z: f32) -> ui.Color {
+    let reach = ((t.x1 - t.x0) * std.f32.abs(l.sin_y) + (t.z1 - t.z0) * std.f32.abs(l.cos_y)) * 0.5
+    let near = ((x - (t.x0 + t.x1) * 0.5) * l.sin_y + (z - (t.z0 + t.z1) * 0.5) * l.cos_y) / large(reach, 1.0)
+    let crest = within((y - q.level) / large(q.high * 0.2, 1.0), -1.0, 1.0)
+    let base = ui.Color.mix_srgb(inks[1], inks[2], within(0.42 + near * 0.42 - crest * 0.35, 0.0, 1.0))
+    ui.Color.mix_srgb(base, inks[0], within(crest * 0.45, 0.0, 0.45))
+}
+
+/// An open glass box with liquid in it: the far walls from inside, the surface, then the near walls.
+fn tank(st: Stage, mut out: Vec<ui.engine.TriInst>, t: Tower, l: Lens, glass_ink: ui.Color, alpha: f32) {
+    let it = st.items[t.i]
+    let high = t.high - t.low
+    let share = small(it.level.x, 0.88)
+    let level = t.low + high * share
+    let inks = liquid_inks(it, 0.0, st.dim_of(it))
+    let black = rgb(0x05060au32)
+    let wide = t.x1 - t.x0
+    let deep = t.z1 - t.z0
+    let run = wide + deep * 0.6
+    // Small ones are too small to show a wave.
+    let n: u64 = if it.stir < 0.02 && it.tilt == 0.0 { 1 } else if wide + deep > 200.0 { 9 } else if wide + deep > 60.0 { 4 } else { 1 }
+    let none = Soft { ab: false, bc: false, cd: false, da: false }
+    let pool = Pool { level, run, high }
+
+    for w in 0..4 {
+        if faces_eye(t, w, l) { continue }
+        let (ax, az, bx, bz) = wall(t, w)
+        let shade = ui.Color.over_srgb(glass_ink, black, 0.30)
+        let foot = ui.Color.over_srgb(inks[2], black, 0.25)
+        face(mut out, l.put(ax, t.high, az), l.put(bx, t.high, bz), l.put(bx, t.low, bz), l.put(ax, t.low, az), shade, shade, foot, foot, alpha, Soft { ab: true, bc: false, cd: false, da: false })
+    }
+    let mx = (t.x0 + t.x1) * 0.5
+    let mz = (t.z0 + t.z1) * 0.5
+    let my = surface(st, it, t, pool, mx, mz)
+    let mid = l.put(mx, my, mz)
+    let heart = sheen(inks, t, pool, l, mx, my, mz)
+    for w in 0..4 {
+        let (ax, az, bx, bz) = wall(t, w)
+        for j in 0..n {
+            let u0 = j.to_f32() / n.to_f32()
+            let u1 = (j + 1).to_f32() / n.to_f32()
+            let (px, pz) = (ax + (bx - ax) * u0, az + (bz - az) * u0)
+            let (qx, qz) = (ax + (bx - ax) * u1, az + (bz - az) * u1)
+            let (py, qy) = (surface(st, it, t, pool, px, pz), surface(st, it, t, pool, qx, qz))
+            tri(mut out, mid, l.put(px, py, pz), l.put(qx, qy, qz), heart, sheen(inks, t, pool, l, px, py, pz), sheen(inks, t, pool, l, qx, qy, qz), alpha, SHARP_AB | SHARP_BC | SHARP_CA)
+        }
+    }
+    for w in 0..4 {
+        if !faces_eye(t, w, l) { continue }
+        let (ax, az, bx, bz) = wall(t, w)
+        let dark = (1.0 - light_on(w, l)) * 0.42
+        let hot = ui.Color.over_srgb(inks[1], black, dark * 0.5)
+        let body = ui.Color.over_srgb(inks[2], black, dark)
+        let foot = ui.Color.over_srgb(inks[3], black, dark)
+        let pane = rgb(0xffffffu32)
+        let open_a = !faces_eye(t, (w + 3) % 4, l)
+        let open_b = !faces_eye(t, (w + 1) % 4, l)
+        for j in 0..n {
+            let u0 = j.to_f32() / n.to_f32()
+            let u1 = (j + 1).to_f32() / n.to_f32()
+            let (px, pz) = (ax + (bx - ax) * u0, az + (bz - az) * u0)
+            let (qx, qz) = (ax + (bx - ax) * u1, az + (bz - az) * u1)
+            let (y0, y1) = (surface(st, it, t, pool, px, pz), surface(st, it, t, pool, qx, qz))
+            let (m0, m1) = (large(y0 - 7.0, (y0 + t.low) * 0.5), large(y1 - 7.0, (y1 + t.low) * 0.5))
+            let side = Soft { ab: false, bc: j == n - 1 && open_b, cd: false, da: j == 0 && open_a }
+            let foot_side = Soft { ab: false, bc: side.bc, cd: true, da: side.da }
+            // The glass above the surface lets the inside show.
+            face(mut out, l.put(px, t.high, pz), l.put(qx, t.high, qz), l.put(qx, y1, qz), l.put(px, y0, pz), pane, pane, pane, pane, alpha * 0.09, none)
+            face(mut out, l.put(px, y0, pz), l.put(qx, y1, qz), l.put(qx, m1, qz), l.put(px, m0, pz), hot, hot, body, body, alpha, side)
+            face(mut out, l.put(px, m0, pz), l.put(qx, m1, qz), l.put(qx, t.low, qz), l.put(px, t.low, pz), body, body, foot, foot, alpha, foot_side)
+        }
+    }
+    // The bright waterline goes on last, so no wall can cut into it.
+    if high <= 6.0 { return }
+    for w in 0..4 {
+        if !faces_eye(t, w, l) { continue }
+        let (ax, az, bx, bz) = wall(t, w)
+        for j in 0..n {
+            let u0 = j.to_f32() / n.to_f32()
+            let u1 = (j + 1).to_f32() / n.to_f32()
+            let (px, pz) = (ax + (bx - ax) * u0, az + (bz - az) * u0)
+            let (qx, qz) = (ax + (bx - ax) * u1, az + (bz - az) * u1)
+            line(mut out, l.put(px, surface(st, it, t, pool, px, pz), pz), l.put(qx, surface(st, it, t, pool, qx, qz), qz), 1.6, inks[0], alpha * 0.9)
+        }
+    }
+}
+
+/// The whole city, on its plate.
+pub fn draw_city(s: State, mut out: Vec<ui.engine.TriInst>) {
+    let st = s.stage
+    let l = st.lens()
+    let up = smooth(st.rise.x)
+    let plate = Tower { i: 0, head: 0, x0: st.area.w * -0.5 - 10.0 * up, x1: st.area.w * 0.5 + 10.0 * up, z0: st.area.h * -0.5 - 10.0 * up, z1: st.area.h * 0.5 + 10.0 * up, low: -FLOOR * up, high: -0.5 * up }
+    walls(mut out, plate, l, rgb(0x2b3550u32), up)
+    lid(mut out, plate, l, rgb(0x131824u32), up)
+    rims(mut out, plate, l, 0.22, up)
+    let black = rgb(0x05060au32)
+    let white = rgb(0xffffffu32)
+    // What stands on a ticked folder goes with it.
+    let picked: Vec<bool> = []
+    let where_is: Map<u64, u64> = Map.new()
+    for i in 0..st.items.len() {
+        let on = where_is.get(st.items[i].up) catch { _ => NOWHERE }
+        picked.push(st.items[i].picked || (on != NOWHERE && picked[on]))
+        where_is.insert(st.items[i].key, i)
+    }
+    for t in st.city(l) {
+        let it = st.items[t.i]
+        let alpha = within(it.alpha.x, 0.0, 1.0)
+        let fill = fill_now(st, it)
+        let rim = if picked[t.i] { if it.holds { 0.4 } else { 0.95 } } else { 0.26 * (1.0 - st.dim_of(it)) + it.hot.x * 0.40 }
+        if it.holds || it.level.x < 0.01 {
+            let body = ui.Color.over_srgb(fill, white, it.hot.x * 0.10)
+            walls(mut out, t, l, body, alpha)
+            // Lower terraces are darker, which sets off what stands on them.
+            lid(mut out, t, l, ui.Color.over_srgb(ui.Color.over_srgb(body, white, 0.09), black, if it.holds { 0.10 } else { 0.0 }), alpha)
+        } else {
+            if st.clean.x > 0.01 && it.tint {
+                let p = l.put((t.x0 + t.x1) * 0.5, t.high, (t.z0 + t.z1) * 0.5)
+                glow(mut out, p.x, p.y, small(t.x1 - t.x0, t.z1 - t.z0) * 0.6 * l.zoom + 26.0, rgb(MOLTEN), st.clean.x * alpha * (if picked[t.i] { 0.45 } else { 0.22 }) * (1.0 - st.dim_of(it)) * up)
+            }
+            tank(st, mut out, t, l, fill, alpha)
+        }
+        if t.x1 - t.x0 > 5.0 && t.z1 - t.z0 > 5.0 { rims(mut out, t, l, rim, alpha) }
+    }
+}
+
+/// Which side of the line from `u` to `v` a point is on.
+fn side_of(p: Pt, u: Pt, v: Pt) -> f32 { (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x) }
+
+fn inside(p: Pt, a: Pt, b: Pt, c: Pt, d: Pt) -> bool {
+    let (e, f, g, h) = (side_of(p, a, b), side_of(p, b, c), side_of(p, c, d), side_of(p, d, a))
+    (e >= 0.0 && f >= 0.0 && g >= 0.0 && h >= 0.0) || (e <= 0.0 && f <= 0.0 && g <= 0.0 && h <= 0.0)
+}
+
+/// The front-most tower at a point on screen.
+pub fn Stage.pick_city(st: Stage, x: f32, y: f32) -> Option<u64> {
+    let l = st.lens()
+    let all = st.city(l)
+    let p = Pt { x, y }
+    let n = all.len()
+    while n > 0 {
+        n -= 1
+        let t = all[n]
+        if !st.items[t.i].live || st.items[t.i].alpha.x < 0.3 { continue }
+        let hit = inside(p, l.put(t.x0, t.high, t.z1), l.put(t.x1, t.high, t.z1), l.put(t.x1, t.high, t.z0), l.put(t.x0, t.high, t.z0))
+        for w in 0..4 {
+            if hit || !faces_eye(t, w, l) { continue }
+            let (ax, az, bx, bz) = wall(t, w)
+            hit = inside(p, l.put(ax, t.high, az), l.put(bx, t.high, bz), l.put(bx, t.low, bz), l.put(ax, t.low, az))
+        }
+        if hit { return .Some(st.items[t.i].key) }
+    }
+    .None
+}
+
+/// Name tags over the biggest top-level items, each on a thin line down to what it names.
+fn draw_tags(s: State, mut v: ui.View<Msg>) {
+    let st = s.stage
+    let here = within(st.rise.x * 6.0 - 5.0, 0.0, 1.0)
+    if here <= 0.0 { return }
+    let l = st.lens()
+    let all = st.city(l)
+    // Each tag stands on the tallest roof of what it names.
+    let peaks: Vec<f32> = []
+    let roofs: Vec<u64> = []
+    for _it in st.items { peaks.push(0.0); roofs.push(NOWHERE) }
+    for n in 0..all.len() {
+        let t = all[n]
+        let peak = st.items[t.i].stand.to + st.items[t.i].tall.to
+        if peak > peaks[t.head] { peaks[t.head] = peak; roofs[t.head] = n }
+    }
+    let order: Vec<u64> = []
+    for i in 0..st.items.len() { if st.items[i].live && st.items[i].depth == 1 && st.items[i].alpha.x > 0.5 && roofs[i] != NOWHERE { order.push(i) } }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => st.items[b].size.cmp(st.items[a].size) }
+    let font = ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    let foot = ui.Font.sized(11.0, ui.FACE_REGULAR)
+    let taken: Vec<Rect> = []
+    for i in order {
+        if taken.len() >= 9 { break }
+        let it = st.items[i]
+        if it.size * 60 < st.items[st.item(st.root) ?? i].size { break }
+        let name = clip(it.name, 20)
+        let amount = s.note(it)
+        let name_w = v.measure_text(name, font)
+        let w = name_w + v.measure_text(amount, foot) + 27.0
+        let t = all[roofs[i]]
+        let foot_at = l.put((t.x0 + t.x1) * 0.5, t.high, (t.z0 + t.z1) * 0.5)
+        // Close up, some of them are out of the picture.
+        if foot_at.x < st.area.x || foot_at.x > st.area.x + st.area.w || foot_at.y > st.area.y + st.area.h { continue }
+        let at = Rect { x: within(foot_at.x - w * 0.5, 8.0, large(8.0, st.area.x + st.area.w - w)), y: foot_at.y - 44.0, w, h: 22.0 }
+        // Move up past tags that are already there, or leave this one out.
+        let tries: u64 = 0
+        let clear = false
+        while !clear && tries < 5 {
+            clear = true
+            for r in taken { if at.x < r.x + r.w + 5.0 && r.x < at.x + at.w + 5.0 && at.y < r.y + r.h + 4.0 && r.y < at.y + at.h + 4.0 { at.y = r.y - at.h - 4.0; clear = false } }
+            tries += 1
+        }
+        if !clear || at.y < HEAD_H { continue }
+        taken.push(at)
+        let alpha = here * (1.0 - st.focus.x * 0.75 * (1.0 - within(it.hot.x * 1.6, 0.0, 1.0)))
+        // Lines and tags glide when they have to make room.
+        let y = v.spring("tag-y${it.key}", at.y, ui.motion.REFLOW)
+        v.stack("post${it.key}", layer(foot_at.x, y + at.h)) { mut v =>
+            v.rect("post", ui.Box { w: .Fixed(1.0), h: .Fixed(large(foot_at.y - y - at.h, 0.0)), style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.45 * alpha)) }) })
+        }
+        let card = v.style(ui.Style {
+            overlay: true, blocks_input: false, opacity: alpha, radius: 11.0, border_w: 0.5, border: .Some(ui.Color.from_rgb(0xffffffu32, 0.22))
+            bg: .Some(ui.Color.from_rgb(0x10131bu32, 0.86)), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.35
+        })
+        v.stack("tag${it.key}", layer(at.x, y)) { mut v =>
+            v.row("tag", ui.Box { w: .Fixed(w), h: .Fixed(22.0), gap: 7.0, align: .Center, justify: .Center, style: card }) { mut v =>
+                v.text("name", name, v.style(ui.Style { font, color: .Some(rgb(0xffffffu32)) }))
+                v.text("size", amount, v.style(ui.Style { font: foot, color: .Some(rgb(0xb9bcc8u32)) }))
+            }
+        }
+    }
+}

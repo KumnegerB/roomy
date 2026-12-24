@@ -7,9 +7,12 @@ A native macOS app written in [Blood](https://github.com/anomalyco/blood), drawn
 
 [Watch it in full quality](media/demo.mp4). The projects in it are made up.
 
+![The blocks growing into a 3D city that can be turned](media/3d.gif)
+
 ## What it does
 
-- **Three views of the same thing.** Rings, blocks and bubbles, and every shape bends into the next.
+- **Four views of the same thing.** Rings, blocks, bubbles and 3D, and every shape turns into the next.
+- **3D.** The blocks grow into a city: bigger files are taller. Drag to turn it, scroll to zoom.
 - **Liquid.** Orange liquid shows how much of each folder can be rebuilt, to scale.
 - **Clean up.** Tick folders such as `node_modules` or `target`, review the full paths, then move them to the Trash.
 - **Memory.** Every running app, refreshed every three seconds.
@@ -27,7 +30,7 @@ Or open one folder right away: `Roomy.app/Contents/MacOS/roomy ~/code`
 
 | Key | |
 | --- | --- |
-| `1` `2` `3` | Rings, blocks, bubbles |
+| `1` `2` `3` `4` | Rings, blocks, bubbles, 3D |
 | `c` | Start or stop cleaning up |
 | `Esc` | Back |
 

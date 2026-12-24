@@ -124,3 +124,73 @@ test "what the list lights up stays lit while things move" {
     let _ = st.touch(.Leave, 0.0, 0.0)
     assert st.hover.is_none()
 }
+
+fn sample_city() -> Stage {
+    let st = Stage { area: VIEW }
+    st.show(plan(sample_tree(), 0u32, 7, VIEW), .Swap)
+    let _ = settle(mut st)
+    st.set_form(.City)
+    st
+}
+
+test "the city rises, comes to rest, and lies down again before it changes shape" {
+    let st = sample_city()
+    assert settle(mut st) < 1200
+    assert st.rise.x > 0.99
+    st.set_form(.Rings)
+    assert settle(mut st) < 1200
+    assert st.rise.x < 0.01
+    assert st.mix[0].x > 0.99
+}
+
+test "the city is drawn back to front from every side" {
+    let st = sample_city()
+    let _ = settle(mut st)
+    for turn in 0..24 {
+        st.yaw = turn.to_f32() * TAU / 24.0
+        for tip in 0..3 {
+            st.pitch = 0.30 + tip.to_f32() * 0.5
+            let l = st.lens()
+            let all = st.city(l)
+            assert all.len() == 7
+            for a in 0..all.len() {
+                for b in a + 1..all.len() {
+                    let (p, q) = (all[a], all[b])
+                    let apart = p.x1 <= q.x0 + 0.5 || q.x1 <= p.x0 + 0.5 || p.z1 <= q.z0 + 0.5 || q.z1 <= p.z0 + 0.5
+                    if apart { assert !behind(q, p, l) }
+                    // What stands on something comes after it.
+                    else { assert q.low >= p.high - 0.5 }
+                }
+            }
+        }
+    }
+}
+
+test "a click in the city finds the roof under it, and turning is not a click" {
+    let st = sample_city()
+    let _ = settle(mut st)
+    for turn in 0..8 {
+        st.yaw = turn.to_f32() * TAU / 8.0
+        let l = st.lens()
+        for t in st.city(l) {
+            let it = st.items[t.i]
+            if it.holds { continue }
+            let p = l.put((t.x0 + t.x1) * 0.5, t.high, (t.z0 + t.z1) * 0.5)
+            // Something taller may stand in front, but never something behind it.
+            let hit = st.pick_city(p.x, p.y)
+            assert hit.is_some()
+        }
+    }
+    st.yaw = 0.0
+    st.pitch = 1.35
+    let l = st.lens()
+    let t = st.city(l)[6]
+    let p = l.put((t.x0 + t.x1) * 0.5, t.high, (t.z0 + t.z1) * 0.5)
+    let key = st.items[t.i].key
+    assert st.pick_city(p.x, p.y) == .Some(key)
+    let _ = st.touch(.Down, p.x, p.y)
+    let _ = st.touch(.Move, p.x + 80.0, p.y)
+    assert st.yaw != 0.0
+    assert st.touch(.Up, p.x + 80.0, p.y).is_none()
+    assert settle(mut st) < 1200
+}

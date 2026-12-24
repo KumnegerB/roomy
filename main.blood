@@ -2,8 +2,8 @@
 ///
 /// `roomy` opens the window. `roomy FOLDER` scans that folder right away.
 /// `roomy --script (start | memory | FOLDER) [STEP...]` runs off screen and takes each step in turn:
-/// `click:X,Y`, `hover:X,Y`, `down:X,Y`, `up:X,Y`, `esc`, `wait:MS`, `rest` (until nothing moves),
-/// `pointer` (show where the pointer is), or
+/// `click:X,Y`, `hover:X,Y`, `down:X,Y`, `up:X,Y`, `scroll:X,Y` (by that much, at the pointer),
+/// `esc`, `wait:MS`, `rest` (until nothing moves), `pointer` (show where the pointer is), or
 /// `FILE.png` to save a picture.
 namespace roomy
 
@@ -148,6 +148,7 @@ fn play(step: str, w: ui.Window) needs { ui.WindowHost } {
     // The window takes positions in sixteenths of a point.
     let x = (std.num.parse_i64(xy[0]) ?? 0).to_i32() * 16
     let y = (std.num.parse_i64(xy[1]) ?? 0).to_i32() * 16
+    if step.starts_with("scroll:") { let _ = w.post_event(ui.engine.EV_SCROLL, 0u32, x, y); return }
     let click = step.starts_with("click:")
     if !step.starts_with("up:") { let _ = w.post_event(ui.engine.EV_MOVE, 0u32, x, y) }
     if click || step.starts_with("down:") { let _ = w.post_event(ui.engine.EV_DOWN, 0u32, x, y) }
@@ -265,6 +266,7 @@ fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.C
         }
         .Open(id) => open(mut s, id)
         .Point { what, x, y } => { if s.stage.touch(what, x, y) is .Some(key) { choose(mut s, key, jobs) } }
+        .Wheel { dx, dy } => s.stage.wheel(dx, dy)
         .Over(key) => { s.stage.px = -1.0; s.stage.set_hover(.Some(key)) }
         .Off => s.stage.set_hover(.None)
         // Esc leaves the review first, then the cleanup, then the folder.

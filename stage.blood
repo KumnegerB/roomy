@@ -1,15 +1,16 @@
 /// The moving picture. Every folder, file, app or process on screen is one `Item`, and an item always
-/// knows its place in all three forms (rings, blocks and bubbles), so changing form is a morph and
-/// opening a folder is a zoom. Nothing here draws: `paint.blood` does.
+/// knows its place in every form (rings, blocks and bubbles), so changing form is a morph and
+/// opening a folder is a zoom. The city is the blocks, risen into 3D. Nothing here draws: `paint.blood` does.
 namespace roomy
 
 pub const TAU: f32 = 6.2831855
 const PI: f32 = 3.1415927
 
 @derive(Copy, Eq, Show)
-pub enum Form { Rings, Blocks, Bubbles }
+pub enum Form { Rings, Blocks, Bubbles, City }
 
-pub fn Form.index(f: Form) -> u64 { match f { .Rings => 0, .Blocks => 1, .Bubbles => 2 } }
+/// Which layout a form uses. The city stands on the blocks.
+pub fn Form.index(f: Form) -> u64 { match f { .Rings => 0, .Blocks | .City => 1, .Bubbles => 2 } }
 
 const HIDDEN: Glide = Glide { x: 0.0, v: 0.0, to: 0.0 }
 
@@ -61,6 +62,8 @@ pub const PARTS: u64 = 14
 /// Where something belongs in one layout.
 pub struct Want {
     key: u64
+    /// The key of what it is in.
+    up: u64 = 0
     /// `NO_NODE` for the group of everything too small to show.
     node: u32
     depth: u64
@@ -82,6 +85,7 @@ pub struct Want {
 
 pub struct Item {
     key: u64
+    up: u64 = 0
     node: u32
     depth: u64
     name: str
@@ -103,6 +107,9 @@ pub struct Item {
     picked: bool = false
     /// How full of liquid it is.
     level: Glide = Glide {}
+    /// In the city: how high it is, and how high the ground under it.
+    tall: Glide = Glide {}
+    stand: Glide = Glide {}
     /// How rough the surface is, from 0 to about 1. It always calms down.
     stir: f32 = 0.0
     /// Which way the surface leans, and how fast that changes.
@@ -158,6 +165,17 @@ pub struct Stage {
     /// 1 while cleaning up, which turns everything else down.
     clean: Glide = Glide {}
     beads: Vec<Bead> = []
+    /// How far the city has risen out of the blocks.
+    rise: Glide = Glide {}
+    /// The layout that is showing. The city has to sink before the blocks can turn into something else.
+    posed: u64 = 2
+    /// Where the city is seen from, and how fast it still turns.
+    yaw: f32 = 0.55
+    spin: f32 = 0.0
+    pitch: f32 = 0.66
+    near: Glide = Glide { x: 1.0, v: 0.0, to: 1.0 }
+    /// The mouse button is down.
+    down: bool = false
     /// macOS is set to reduce motion.
     still: bool = false
     busy: bool = true
@@ -277,7 +295,7 @@ pub fn plan(tree: Tree, root: u32, space: u64, area: Rect) -> Vec<Want> {
             let tint = if gone { tree.nodes[id.to_u64()].tint } else { tree.nodes[k.to_u64()].tint }
             let ink = if gone { if tint { ORANGE } else { GRAY } } else { fill_of(tree, k) }
             out.push(Want {
-                key: if gone { mix_key(parent_key, 0x7e57u64) } else { key_of(tree, k, space) }
+                key: if gone { mix_key(parent_key, 0x7e57u64) } else { key_of(tree, k, space) }, up: parent_key
                 node: k, depth, size: sizes[i], ink, odd: i % 2 == 1, tint
                 level: part_of(if gone { rest_junk } else { tree.nodes[k.to_u64()].junk }, sizes[i])
                 name: if gone { "${commas(hidden)} more" } else { tree.nodes[k.to_u64()].name.clone() }
@@ -449,7 +467,7 @@ fn fill_for(ink: u32, depth: u64, holds: bool, odd: bool, form: Form) -> ui.Colo
     let dark = rgb(0x0b0b0eu32)
     // What can be cleaned up is a dark vessel. The liquid in it brings the color.
     let base = rgb(if ink == ORANGE { VESSEL } else { ink })
-    let sink: f32 = if form is .Blocks {
+    let sink: f32 = if form.index() == 1 {
         if holds { if depth == 1 { 0.70 } else { 0.50 } } else { 0.0 }
     } else if depth <= 1 { 0.0 } else if depth == 2 { 0.20 } else if depth == 3 { 0.38 } else { 0.54 }
     let c = ui.Color.over_srgb(base, dark, sink)
@@ -507,6 +525,7 @@ pub fn Stage.show(mut st: Stage, wants: Vec<Want>, change: Change) {
             st.items[i].live = true
             st.items[i].node = w.node
             st.items[i].depth = w.depth
+            st.items[i].up = w.up
             st.items[i].size = w.size
             st.items[i].ink = w.ink
             st.items[i].show = w.show
@@ -531,7 +550,7 @@ pub fn Stage.show(mut st: Stage, wants: Vec<Want>, change: Change) {
                 else if unrelated { gathered(w.p, st) }
                 else { folded(w.p) }
             let it = Item {
-                key: w.key, node: w.node, depth: w.depth, name: w.name.clone(), size: w.size, ink: w.ink
+                key: w.key, up: w.up, node: w.node, depth: w.depth, name: w.name.clone(), size: w.size, ink: w.ink
                 show: w.show, holds: w.holds, odd: w.odd, tint: w.tint, stir: if w.level > 0.0 { 1.0 } else { 0.0 }
                 // A new picture fills up. Zooming finds the liquid already there.
                 level: Glide { x: if unrelated || change is .Same { 0.0 } else { w.level }, v: 0.0, to: w.level }
@@ -569,8 +588,26 @@ pub fn Stage.show(mut st: Stage, wants: Vec<Want>, change: Change) {
         let y = b.depth + (if b.live { 100u64 } else { 0u64 })
         x.cmp(y)
     }
+    st.stack_up()
     st.aim()
     st.find_hover()
+}
+
+/// Works out how high everything stands in the city. Parents come first.
+fn Stage.stack_up(mut st: Stage) {
+    let tops: Map<u64, f32> = Map.new()
+    for i in 0..st.items.len() {
+        if !st.items[i].live { continue }
+        let it = st.items[i]
+        let (key, holds, depth, p) = (it.key, it.holds, it.depth, targets(it))
+        let ground = if it.depth <= 1 { 0.0 } else { tops.get(it.up) catch { _ => 0.0 } }
+        let tall = if depth == 0 { 0.0 } else if holds { TERRACE } else { small(13.0 + std.f32.sqrt(p[BW] * p[BH]) * 0.42, 130.0) }
+        st.items[i].stand.to = ground
+        st.items[i].tall.to = tall
+        // Something new grows out of the ground.
+        if st.items[i].tall.x == 0.0 { st.items[i].stand.x = ground }
+        tops.insert(key, ground + tall)
+    }
 }
 
 fn has_key(wants: Vec<Want>, key: u64) -> bool {
@@ -586,11 +623,14 @@ fn targets(it: Item) -> [f32; 14] {
 
 /// Sets every target that depends on the form.
 fn Stage.aim(mut st: Stage) {
-    let f = st.form.index()
+    // Sink back into flat blocks first.
+    let f: u64 = if st.rise.x > 0.03 { 1 } else { st.form.index() }
+    let look: Form = if f == 0 { .Rings } else if f == 1 { .Blocks } else { .Bubbles }
+    st.posed = f
     for i in 0..3 { st.mix[i].to = if i == f { 1.0 } else { 0.0 } }
     for i in 0..st.items.len() {
         st.items[i].alpha.to = if st.items[i].live && st.items[i].show[f] { 1.0 } else { 0.0 }
-        if st.items[i].live { aim_fill(mut st.items[i], st.form) }
+        if st.items[i].live { aim_fill(mut st.items[i], look) }
     }
 }
 
@@ -615,6 +655,7 @@ pub fn Stage.rename(mut st: Stage, key: u64, next: u64) {
 pub fn Stage.pick(st: Stage, x: f32, y: f32) -> Option<u64> {
     let f = st.form.index()
     if st.mix[f].x < 0.6 { return .None }
+    if st.rise.x > 0.02 { return if st.form is .City && st.rise.x > 0.5 { st.pick_city(x, y) } else { .None } }
     let dx = x - st.mid_x()
     let dy = y - st.mid_y()
     let far = std.f32.sqrt(dx * dx + dy * dy)
@@ -627,7 +668,7 @@ pub fn Stage.pick(st: Stage, x: f32, y: f32) -> Option<u64> {
         if !it.live || !it.show[f] || it.alpha.x < 0.3 { continue }
         let hit = match st.form {
             .Rings => far >= it.p[R0].x && far < it.p[R1].x && turn >= it.p[A0].x && turn < it.p[A0].x + it.p[DA].x
-            .Blocks => x >= it.p[BX].x && x < it.p[BX].x + it.p[BW].x && y >= it.p[BY].x && y < it.p[BY].x + it.p[BH].x
+            .Blocks | .City => x >= it.p[BX].x && x < it.p[BX].x + it.p[BW].x && y >= it.p[BY].x && y < it.p[BY].x + it.p[BH].x
             .Bubbles => {
                 let ex = x - it.p[CX].x
                 let ey = y - it.p[CY].x
@@ -645,7 +686,7 @@ pub fn Stage.item(st: Stage, key: u64) -> Option<u64> {
 }
 
 fn Stage.find_hover(mut st: Stage) {
-    if st.held.is_some() { return }
+    if st.held.is_some() || (st.dragged && st.down) { return }
     // With the pointer elsewhere, keep what the list lit up.
     st.set_hover(if st.px < 0.0 { st.hover } else { st.pick(st.px, st.py) })
 }
@@ -686,23 +727,34 @@ pub fn Stage.touch(mut st: Stage, what: Touch, x: f32, y: f32) -> Option<u64> {
         .Down => {
             st.px = x; st.py = y; st.down_x = x; st.down_y = y
             st.dragged = false
+            st.down = true
+            st.spin = 0.0
             st.pressed = st.pick(x, y)
             if st.form is .Bubbles { st.held = st.pressed }
         }
         .Move => {
             if st.hover.is_none() && st.tip_x.v == 0.0 { st.tip_x.x = x; st.tip_y.x = y }
+            if st.form is .City && st.down {
+                // Turn the city, and leave its liquid behind a little.
+                let turn = (x - st.px) * -0.0068
+                st.yaw += turn
+                st.pitch = within(st.pitch + (y - st.py) * 0.0045, 0.30, 1.35)
+                st.spin = within(st.spin * 0.6 + turn * 60.0 * 0.4, -5.0, 5.0)
+                for i in 0..st.items.len() { if st.items[i].level.x > 0.004 { st.items[i].swing = within(st.items[i].swing + turn * 5.0, -2.2, 2.2); st.items[i].stir = large(st.items[i].stir, small(turn.abs() * 14.0, 0.7)) } }
+            }
             st.px = x; st.py = y
             let dx = x - st.down_x
             let dy = y - st.down_y
-            if st.pressed.is_some() && dx * dx + dy * dy > 25.0 { st.dragged = true; st.calm = 0.0 }
+            if (st.pressed.is_some() || st.down) && dx * dx + dy * dy > 25.0 { st.dragged = true; st.calm = 0.0 }
         }
         .Up => {
             st.px = x; st.py = y
             if !st.dragged && st.pressed.is_some() && st.pick(x, y) == st.pressed { clicked = st.pressed }
             st.pressed = .None
             st.held = .None
+            st.down = false
         }
-        .Leave => { if st.pressed.is_none() { st.px = -1.0; st.py = -1.0; st.hover = .None } }
+        .Leave => { if !st.down { st.px = -1.0; st.py = -1.0; st.hover = .None } }
     }
     st.tip_x.to = st.px
     st.tip_y.to = st.py
@@ -726,6 +778,17 @@ pub fn Stage.step(mut st: Stage, dt: f32, turning: bool) {
     if st.focus.step(quick) { going = true }
     if st.total.step(beat(dt, if st.gentle { 0.35 } else { 0.7 })) { going = true }
     if (st.total.x - st.total.to).abs() < st.total.to.abs() * 0.0005 + 1.0 { st.total = Glide.at(st.total.to) }
+    // The blocks have to be in place before they can rise.
+    st.rise.to = if st.form is .City && st.mix[1].x > 0.97 { 1.0 } else { 0.0 }
+    if st.rise.step(beat(dt, if st.rise.to > 0.5 { 1.5 } else { 0.7 })) { going = true }
+    if st.near.step(quick) { going = true }
+    if (if st.rise.x > 0.03 { 1u64 } else { st.form.index() }) != st.posed { st.aim(); going = true }
+    if st.spin != 0.0 {
+        if !st.down { st.yaw += st.spin * dt }
+        // Holding still before letting go means it should stay there.
+        st.spin *= std.f32.exp((if st.down { -14.0 } else { -2.4 }) * dt)
+        if st.spin.abs() < 0.012 { st.spin = 0.0 } else { going = true }
+    }
     if st.clean.step(move_) { going = true }
     if st.spill(dt) { going = true }
     if st.tip_x.step(quick) { going = true }
@@ -748,6 +811,8 @@ pub fn Stage.step(mut st: Stage, dt: f32, turning: bool) {
         if st.items[i].alpha.step(fade) { going = true }
         if st.items[i].hot.step(quick) { going = true }
         if st.items[i].level.step(pour) { going = true }
+        if st.items[i].tall.step(move_) { going = true }
+        if st.items[i].stand.step(move_) { going = true }
         if st.items[i].slosh(dt) { going = true }
     }
     st.items.retain { (it: Item) -> bool => it.live || it.alpha.x > 0.004 }
@@ -758,6 +823,10 @@ pub fn Stage.step(mut st: Stage, dt: f32, turning: bool) {
 
 /// Jumps to the end, for people who asked macOS to reduce motion.
 fn Stage.land(mut st: Stage) {
+    st.rise = Glide.at(if st.form is .City { 1.0 } else { 0.0 })
+    st.spin = 0.0
+    st.near = Glide.at(st.near.to)
+    st.aim()
     for i in 0..3 { st.mix[i] = Glide.at(st.mix[i].to) }
     st.focus = Glide.at(st.focus.to)
     st.total = Glide.at(st.total.to)
@@ -769,6 +838,8 @@ fn Stage.land(mut st: Stage) {
         st.items[i].alpha = Glide.at(st.items[i].alpha.to)
         st.items[i].hot = Glide.at(st.items[i].hot.to)
         st.items[i].level = Glide.at(st.items[i].level.to)
+        st.items[i].tall = Glide.at(st.items[i].tall.to)
+        st.items[i].stand = Glide.at(st.items[i].stand.to)
         st.items[i].stir = 0.0
     }
     st.clean = Glide.at(st.clean.to)
@@ -861,6 +932,14 @@ fn Item.slosh(mut it: Item, dt: f32) -> bool {
 fn chance(seed: u64, n: u64) -> f32 {
     let h = mix_key(mix_key(seed, n), n * 131)
     ((h >> 17) % 4096).to_f32() / 4096.0
+}
+
+/// Scrolling moves the city closer, or turns it.
+pub fn Stage.wheel(mut st: Stage, dx: f32, dy: f32) {
+    if !(st.form is .City) { return }
+    st.near.to = within(st.near.to * std.f32.exp(dy * -0.004), 0.7, 2.6)
+    st.yaw += dx * 0.004
+    st.busy = true
 }
 
 /// Throws `n` drops up from a point.
