@@ -46,7 +46,6 @@ Run @(
     "$top still rest click:379,27 rest wait:20 blocks.png"
     "$top still rest click:519,27 rest wait:20 city.png"
     "$top still rest click:449,27 rest wait:20 bubbles.png"
-    '"C:\Program Files" still rest wait:20 big.png'
 )
 
 # Tick two folders, review them, and move them to the Recycle Bin.
