@@ -70,8 +70,9 @@ fn glow(mut out: Vec<ui.engine.TriInst>, x: f32, y: f32, r: f32, ink: ui.Color, 
     let rings: u64 = if r > 60.0 { 6 } else { 2 }
     let seams = SHARP_AB | SHARP_BC | SHARP_CA
     for j in 0..n {
-        let (s0, c0) = std.f32.sin_cos(j.to_f32() / n.to_f32() * TAU)
-        let (s1, c1) = std.f32.sin_cos((j + 1).to_f32() / n.to_f32() * TAU)
+        // Turned a little: a seam at exactly 45 degrees runs through pixel centers and shows on Windows.
+        let (s0, c0) = std.f32.sin_cos(j.to_f32() / n.to_f32() * TAU + 0.021)
+        let (s1, c1) = std.f32.sin_cos((j + 1).to_f32() / n.to_f32() * TAU + 0.021)
         let a = Pt { x: x + s0 * r, y: y - c0 * r }
         let b = Pt { x: x + s1 * r, y: y - c1 * r }
         for k in 0..rings {

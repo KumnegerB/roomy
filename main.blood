@@ -3,8 +3,8 @@
 /// `roomy` opens the window. `roomy FOLDER` scans that folder right away.
 /// `roomy --script (start | memory | FOLDER) [STEP...]` runs off screen and takes each step in turn:
 /// `click:X,Y`, `hover:X,Y`, `down:X,Y`, `up:X,Y`, `scroll:X,Y` (by that much, at the pointer),
-/// `esc`, `wait:MS`, `rest` (until nothing moves), `pointer` (show where the pointer is), or
-/// `FILE.png` to save a picture.
+/// `esc`, `wait:MS`, `rest` (until nothing moves), `pointer` (show where the pointer is), `still`
+/// (skip all movement from here on), or `FILE.png` to save a picture.
 namespace roomy
 
 const TITLE: str = "Roomy"
@@ -306,8 +306,8 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
     let last = std.perf.now_ns()
     let at: u64 = 0
     let hold: u64 = 0
-    // A script waits for the first picture unless it starts with `now`.
-    let resting = steps.len() == 0 || steps[0] != "now"
+    // A script waits for the first picture unless it starts with `now` or `still`.
+    let resting = steps.len() == 0 || (steps[0] != "now" && steps[0] != "still")
     let size = ui.Size { w: s.width, h: s.height }
     let dressed = false
     sync(mut s, .Swap)
@@ -358,6 +358,7 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
         at += 1
         if step == "rest" { resting = true }
         else if step == "pointer" { s.pointer = true }
+        else if step == "still" { s.stage.still = true; s.stage.busy = true }
         else if step.starts_with("wait:") { hold = (std.num.parse_u64(step[5..step.len()]) ?? 0) * 120 / 1000 }
         else if step.ends_with(".png") {
             let saved = false

@@ -246,7 +246,7 @@ fn draw_header(s: State, mut v: ui.View<Msg>) {
             v.text("status", if s.scanning { "Scanning…" } else { "${commas(it_count(s))} files" }, muted)
             ui.kit.icon_button(mut v, "reveal", if std.os.windows() { "Show in Explorer" } else { "Show in Finder" }, "folder", .Md, .Ghost, .Dark, .Reveal)
             ui.kit.icon_button(mut v, "again", "Scan again", "arrow.clockwise", .Md, .Ghost, .Dark, .Rescan)
-            ui.kit.icon_button(mut v, "places", "Choose another place", "square.grid.2x2", .Md, .Ghost, .Dark, .Places)
+            ui.kit.icon_button(mut v, "places", "Choose another place", if std.os.windows() { "house" } else { "square.grid.2x2" }, .Md, .Ghost, .Dark, .Places)
         }
     }
 }

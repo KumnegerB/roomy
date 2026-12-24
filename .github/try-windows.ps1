@@ -38,17 +38,19 @@ function Run([string[]]$scripts) {
         })
     }
 }
+# Drawing takes about a second a frame here, so all but one of these skip the movement.
 Run @(
-    'start now start0.png wait:500 start.png'
-    "$top now scan0.png wait:1000 scan1.png"
-    'memory now memory0.png wait:1500 memory.png'
-    "$top rest rings.png"
-    "$top rest click:379,27 rest blocks.png"
-    "$top rest click:519,27 rest city.png"
+    'start now wait:200 start.png'
+    'memory still rest wait:20 memory.png'
+    "$top still rest wait:20 rings.png"
+    "$top still rest click:379,27 rest wait:20 blocks.png"
+    "$top still rest click:519,27 rest wait:20 city.png"
+    "$top still rest click:449,27 rest wait:20 bubbles.png"
 )
 
 # Tick two folders, review them, and move them to the Recycle Bin.
-Run @("$top rest click:1030,150 rest clean.png click:1030,395 click:1030,439 rest click:1030,716 rest review.png click:1030,342 rest wait:1500 moved.png")
+Run @("$top still rest click:1030,150 rest wait:20 clean.png click:1030,395 click:1030,439 rest click:1030,716 rest wait:20 review.png click:1030,342 rest wait:20 moved.png")
+Write-Host "Oddly named programs that really run here: $((Get-Process | Where-Object Name -match '\.exe\d' | ForEach-Object Name) -join ', ')"
 $bin = @((New-Object -ComObject Shell.Application).Namespace(10).Items() | ForEach-Object { $_.Name })
 Write-Host "In the Recycle Bin: $($bin -join ', ')"
 if (Test-Path "$top\engine\target") { $problems += 'engine\target was not moved' }

@@ -7,6 +7,8 @@ A native app for macOS and Windows, written in [Blood](https://github.com/anomal
 
 ![Roomy filling up with what can be rebuilt, then moving three folders to the Trash](media/demo.gif)
 
+**[Download for Windows](https://github.com/lulacoder/roomy/releases/latest/download/Roomy.exe)** · [Build it on a Mac](#build-and-run)
+
 [Watch it in full quality](media/demo.mp4). The projects in it are made up.
 
 ![The blocks growing into a 3D city that can be turned](media/3d.gif)
@@ -16,12 +18,17 @@ A native app for macOS and Windows, written in [Blood](https://github.com/anomal
 - **Four views of the same thing.** Rings, blocks, bubbles and 3D, and every shape turns into the next.
 - **3D.** The blocks grow into a city: bigger files are taller. Drag to turn it, scroll to zoom.
 - **Liquid.** Orange liquid shows how much of each folder can be rebuilt, to scale.
-- **Clean up.** Tick folders such as `node_modules` or `target`, review the full paths, then move them to the Trash.
+- **Clean up.** Tick folders such as `node_modules` or `target`, review the full paths, then move them to the Trash or the Recycle Bin.
 - **Memory.** Every running app, refreshed every three seconds.
 
 ## Build and run
 
-You need an Apple silicon Mac with macOS 15 or later, the Xcode Command Line Tools and Blood 0.0.19.
+**Windows:** [`Roomy.exe`](https://github.com/lulacoder/roomy/releases/latest) is one file with nothing to
+install. It needs 64-bit Windows 10 or 11 on an Intel or AMD processor from about 2015 or later. It is not
+signed, so Windows may warn you the first time: choose *More info*, then *Run anyway*. Folders you have no
+access to are left out. To build it yourself, see [build-windows.ps1](build-windows.ps1).
+
+**Mac:** you need Apple silicon, macOS 15 or later, the Xcode Command Line Tools and Blood 0.0.19.
 
 ```sh
 ./build.sh
@@ -39,10 +46,10 @@ Or open one folder right away: `Roomy.app/Contents/MacOS/roomy ~/code`
 ## What counts as rebuildable
 
 A name is never enough. `node_modules` needs a `package.json` next to it, and `target` needs a
-`Cargo.toml` or `pom.xml`. Folders with their own Git repository, installed apps, and macOS's own
-caches are never offered. The rules are in [cleanup.blood](cleanup.blood).
+`Cargo.toml` or `pom.xml`. Folders with their own Git repository, installed apps, and the system's
+own folders are never offered. The rules are in [cleanup.blood](cleanup.blood).
 
-Roomy checks each folder again right before it moves, and never empties the Trash. Still, read the
+Roomy checks each folder again right before it moves, and never empties the Trash or the Recycle Bin. Still, read the
 paths in the review: rebuilding can take time and a connection, and a rule can be wrong about a folder.
 
 ## Development
