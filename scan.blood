@@ -23,6 +23,8 @@ pub struct Listing {
     links: Vec<Link> = []
     dev: u64 = 0
     denied: bool = false
+    /// Which project files are in here.
+    marks: u32 = 0
 }
 
 /// One folder's listing. `id` is the folder's node in the tree.
@@ -61,6 +63,7 @@ fn list_folder(f: Folder) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
                     .Malformed { rec_end } => at = rec_end
                     .Entry { rec_end, noff, raw_len, objtype, dev, ino, nlink, st_fl, dsize, .. } => {
                         at = rec_end
+                        out.marks |= mark_of(buf.view_of()[noff..noff + raw_len])
                         if objtype == 2u32 {
                             if dev == out.dev && (st_fl & CLOUD_ONLY) == 0u32 {
                                 let name = std.text.from_utf8_slice(buf.view_of()[noff..noff + raw_len]) ?? ""
@@ -138,6 +141,7 @@ fn scan_all(path: str, scan: u64, jobs: std.sync.Channel<Job>, results: std.sync
 pub fn apply(mut t: Tree, b: Batch) {
     for f in b.filled {
         if f.list.denied { t.nodes[f.id.to_u64()].denied = true }
+        t.settle_folder(f.id, f.list.marks)
         for item in f.list.items {
             let id = t.add(f.id, item.name, if item.dir { .Dir } else { .File })
             if !item.dir { t.grow(id, item.size, 1) }

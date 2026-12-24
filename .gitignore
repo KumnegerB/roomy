@@ -8,3 +8,5 @@
 *.obj
 /roomy
 /Roomy.app/
+/roomy.mp4
+.DS_Store

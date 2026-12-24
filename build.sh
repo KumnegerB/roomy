@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
 app=Roomy.app/Contents
 mkdir -p "$app/MacOS"
-blood build roomy.main -o "$app/MacOS/roomy"
+blood build roomy.main --release -o "$app/MacOS/roomy"
 cat > "$app/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

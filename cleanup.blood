@@ -1,0 +1,200 @@
+/// What can be cleaned up, and moving it to the Trash.
+///
+/// A name alone is never enough: a `target` folder only counts next to a `Cargo.toml` or `pom.xml`.
+/// The same check runs again on the real folder right before it moves.
+namespace roomy
+
+/// Who makes a folder, which says how to get it back.
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    /// Not something to clean up.
+    Keep
+    Node
+    Web
+    Rust
+    Java
+    Swift
+    Python
+    Flutter
+    Downloads
+    Xcode
+    Models
+    Caches
+}
+
+pub const SORT_COUNT: u64 = 12
+pub const SORTS: [Sort; 12] = [.Keep, .Node, .Web, .Rust, .Java, .Swift, .Python, .Flutter, .Downloads, .Xcode, .Models, .Caches]
+
+pub fn Sort.index(k: Sort) -> u64 {
+    for i in 0..SORT_COUNT { if SORTS[i] == k { return i } }
+    0
+}
+
+pub fn Sort.label(k: Sort) -> str {
+    match k {
+        .Keep => "Everything else", .Node => "node_modules", .Web => "Web builds", .Rust => "Rust builds"
+        .Java => "Java builds", .Swift => "Swift builds", .Python => "Python", .Flutter => "Flutter builds"
+        .Downloads => "Package downloads", .Xcode => "Xcode", .Models => "AI models", .Caches => "App caches"
+    }
+}
+
+/// What brings it back.
+pub fn Sort.remedy(k: Sort) -> str {
+    match k {
+        .Keep => "", .Node => "npm install brings it back", .Web => "back with the next build", .Rust => "cargo build brings it back"
+        .Java => "back with the next build", .Swift => "swift build brings it back", .Python => "set up again with pip or uv", .Flutter => "flutter build brings it back"
+        .Downloads => "downloaded again when needed", .Xcode => "Xcode makes it again", .Models => "a big download to get back", .Caches => "the app makes it again"
+    }
+}
+
+// Files that say what kind of project a folder is.
+pub const PACKAGE_JSON: u32 = 1
+pub const CARGO: u32 = 2
+pub const MAVEN: u32 = 4
+pub const GRADLE: u32 = 8
+pub const SWIFT: u32 = 16
+pub const VENV: u32 = 32
+pub const PUBSPEC: u32 = 64
+pub const PODFILE: u32 = 128
+pub const GIT: u32 = 256
+
+fn same(raw: [u8], want: str) -> bool {
+    if raw.len != want.len() { return false }
+    for i in 0..raw.len { if raw[i] != want.byte(i) { return false } }
+    true
+}
+
+/// The mark a file name leaves on its folder. This runs for every file, so length decides first.
+pub fn mark_of(name: [u8]) -> u32 {
+    match name.len {
+        4 => if same(name, ".git") { GIT } else { 0 }
+        7 => if same(name, "pom.xml") { MAVEN } else if same(name, "Podfile") { PODFILE } else { 0 }
+        10 => if same(name, "Cargo.toml") { CARGO } else if same(name, "pyvenv.cfg") { VENV } else { 0 }
+        12 => if same(name, "package.json") { PACKAGE_JSON } else if same(name, "build.gradle") { GRADLE } else if same(name, "pubspec.yaml") { PUBSPEC } else { 0 }
+        13 => if same(name, "Package.swift") { SWIFT } else { 0 }
+        16 => if same(name, "build.gradle.kts") { GRADLE } else { 0 }
+        _ => 0
+    }
+}
+
+/// Where a folder is, passed down from its parent.
+@derive(Copy, Eq, Show)
+pub struct Ground {
+    /// Projects can live here. Not in hidden folders, `Library`, installed apps or package managers.
+    project: bool = true
+    /// Inside somebody's home folder.
+    home: bool = false
+}
+
+/// The ground inside the folder `name`, which sits in `parent` and holds the files marked in `own`.
+pub fn Ground.inside(g: Ground, name: str, parent: str, own: u32) -> Ground {
+    let shared: [str; 10] = ["Applications", "Library", "System", "node_modules", "site-packages", "Cellar", "homebrew", "opt", "usr", "extensions"]
+    let project = g.project && !name.starts_with(".") && !name.ends_with(".app")
+    for s in shared { if name == s { project = false } }
+    // Other apps' private data. macOS guards it, and so does Roomy.
+    let sealed = name == "Containers" || name == "Group Containers"
+    Ground { project: (project || (own & GIT) != 0) && !sealed, home: (g.home || parent == "Users") && !sealed }
+}
+
+/// Decides whether `name`, in `parent`, in `grand`, can be cleaned up. `own` marks the files in the
+/// folder and `beside` the files next to it. `g` is the ground it stands on.
+pub fn classify(name: str, parent: str, grand: str, own: u32, beside: u32, g: Ground) -> Sort {
+    // A folder with its own repository in it is somebody's work, whatever it is called.
+    if (own & GIT) != 0 { return .Keep }
+    if g.project {
+        let web = (beside & PACKAGE_JSON) != 0
+        if web && name == "node_modules" { return .Node }
+        if web && (name == ".next" || name == ".nuxt" || name == ".turbo" || name == ".svelte-kit" || name == ".parcel-cache") { return .Web }
+        if name == "target" { if (beside & CARGO) != 0 { return .Rust } ; if (beside & MAVEN) != 0 { return .Java } }
+        if (beside & GRADLE) != 0 && (name == "build" || name == ".gradle") { return .Java }
+        if (beside & SWIFT) != 0 && name == ".build" { return .Swift }
+        if (beside & PODFILE) != 0 && name == "Pods" { return .Xcode }
+        if (beside & PUBSPEC) != 0 && (name == "build" || name == ".dart_tool") { return .Flutter }
+        if (own & VENV) != 0 && (name == ".venv" || name == "venv" || name == "env") { return .Python }
+        if name == "__pycache__" || name == ".pytest_cache" || name == ".mypy_cache" || name == ".ruff_cache" { return .Python }
+    }
+    if !g.home { return .Keep }
+    if name == "DerivedData" && parent == "Xcode" || name == "iOS DeviceSupport" && parent == "Xcode" { return .Xcode }
+    if name == "_cacache" && parent == ".npm" || name == "registry" && parent == ".cargo" || name == "caches" && parent == ".gradle" { return .Downloads }
+    if name == "store" && parent == "pnpm" || name == ".pnpm-store" || name == "cache" && parent == "install" && grand == ".bun" { return .Downloads }
+    if name == "mod" && parent == "pkg" && grand == "go" { return .Downloads }
+    if name == "huggingface" && parent == ".cache" { return .Models }
+    if parent == ".cache" || parent == "Caches" && grand == "Library" {
+        for tool in ["Homebrew", "pnpm", "Yarn", "pip", "uv", "go-build", "node-gyp", "ms-playwright", "CocoaPods"] { if name == tool { return .Downloads } }
+        // macOS looks after its own.
+        return if name.starts_with("com.apple.") || name == "CloudKit" { .Keep } else { .Caches }
+    }
+    .Keep
+}
+
+/// The ground a scan starts on, worked out from its path.
+pub fn ground_at(path: str) -> Ground {
+    let g = Ground {}
+    let before = ""
+    for part in path.split("/") {
+        if part.len() == 0 { continue }
+        // The top of the disk is mounted under `/System/Volumes`, which says nothing about a project.
+        if part == "System" && before == "" || part == "Volumes" || part == "Data" && before == "Volumes" { before = part.clone(); continue }
+        g = g.inside(part, before, 0)
+        before = part.clone()
+    }
+    g
+}
+
+/// The path people know. macOS also shows the same folders under `/System/Volumes/Data`.
+pub fn usual_path(path: str) -> str {
+    let long = "/System/Volumes/Data"
+    for top in ["/Users/", "/Applications/", "/Library/", "/private/", "/opt/"] {
+        if path.starts_with("${long}${top}") { return path[long.len()..path.len()].clone() }
+    }
+    path.clone()
+}
+
+pub enum Errand {
+    Trash { id: u32, scan: u64, path: str, sort: Sort, ground: Ground }
+    Stop
+}
+
+/// What became of one folder. `problem` is empty when it moved.
+pub struct Outcome { id: u32, scan: u64, problem: str }
+
+/// The last part of a path, and the path in front of it.
+pub fn split_path(path: str) -> (str, str) {
+    let at = path.rfind("/") catch { _ => return (path.clone(), "") }
+    (path[at + 1..path.len()].clone(), path[0..at].clone())
+}
+
+/// Looks at the real folder once more. The disk may have changed since the scan.
+fn still_fits(path: str, sort: Sort, ground: Ground) -> bool needs { std.os.Libc, walk.DarwinBulkSys } {
+    let (name, up) = split_path(path)
+    let (parent, above) = split_path(up)
+    let (grand, _rest) = split_path(above)
+    let own = list_folder(Folder { id: 0u32, path: path.clone(), dev: 0 })
+    let beside = list_folder(Folder { id: 0u32, path: up, dev: 0 })
+    if own.dev == 0 || own.denied { return false }
+    sort != .Keep && classify(name, parent, grand, own.marks, beside.marks, ground) == sort
+}
+
+/// Moves folders to the Trash, one at a time. It never deletes anything.
+pub fn trash_worker(errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) needs { std.sys.Process, std.os.Libc, walk.DarwinBulkSys } {
+    loop {
+        let errand = errands.recv() catch { _ => return }
+        match move errand {
+            .Stop => return
+            .Trash { id, scan, path, sort, ground } => {
+                let real = usual_path(path)
+                let problem = if !real.starts_with("/") || !still_fits(real, sort, ground) { "It changed since the scan" } else { to_trash(real) }
+                let _ = outcomes.send(Outcome { id, scan, problem })
+            }
+        }
+    }
+}
+
+fn to_trash(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/trash")
+    cmd.args = [path.clone()]
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { "" } else { "macOS didn't allow it" }
+    } catch { _ => "The Trash didn't answer" }
+}

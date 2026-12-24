@@ -1,0 +1,93 @@
+namespace roomy
+
+const YARD: Ground = Ground { project: true, home: true }
+
+test "a folder only counts next to its project file" {
+    assert classify("node_modules", "web", "code", 0, PACKAGE_JSON, YARD) == .Node
+    assert classify("node_modules", "web", "code", 0, 0, YARD) == .Keep
+    assert classify("target", "tool", "code", 0, CARGO, YARD) == .Rust
+    assert classify("target", "tool", "code", 0, MAVEN, YARD) == .Java
+    assert classify("target", "photos", "code", 0, 0, YARD) == .Keep
+    assert classify("build", "app", "code", 0, 0, YARD) == .Keep
+    assert classify("build", "app", "code", 0, GRADLE, YARD) == .Java
+    assert classify(".venv", "py", "code", VENV, 0, YARD) == .Python
+    assert classify(".venv", "py", "code", 0, 0, YARD) == .Keep
+}
+
+test "a folder with its own repository is never offered" {
+    assert classify("node_modules", "web", "code", GIT, PACKAGE_JSON, YARD) == .Keep
+    assert classify("target", "tool", "code", GIT, CARGO, YARD) == .Keep
+}
+
+test "caches only count in a home folder, and macOS keeps its own" {
+    let away = Ground { project: true, home: false }
+    assert classify("Spotify", "Caches", "Library", 0, 0, YARD) == .Caches
+    assert classify("Spotify", "Caches", "Library", 0, 0, away) == .Keep
+    assert classify("com.apple.Safari", "Caches", "Library", 0, 0, YARD) == .Keep
+    assert classify("Homebrew", "Caches", "Library", 0, 0, YARD) == .Downloads
+    assert classify("Caches", "Library", "me", 0, 0, YARD) == .Keep
+}
+
+test "installed programs are left alone" {
+    let app = ground_at("/Applications/Editor.app/Contents")
+    assert classify("node_modules", "Contents", "Editor.app", 0, PACKAGE_JSON, app) == .Keep
+    // Some apps are folders full of tools, not one `.app`.
+    let tools = ground_at("/Applications/Unity/Hub/Editor")
+    assert classify("__pycache__", "Editor", "Hub", 0, 0, tools) == .Keep
+    let hidden = ground_at("/Users/me/.tools/x")
+    assert classify("node_modules", "x", ".tools", 0, PACKAGE_JSON, hidden) == .Keep
+    // A repository in a hidden folder is still somebody's project.
+    assert ground_at("/Users/me/.trees").inside("web", ".trees", GIT).project
+    // Inside another package, nothing says it can be installed again.
+    assert !ground_at("/Users/me/web/node_modules/pkg").project
+    assert !ground_at("/Users/me/Library/Containers/mail/Data").home
+}
+
+test "the whole disk and its usual path stand on the same ground" {
+    assert ground_at("/System/Volumes/Data/Users/me/code") == ground_at("/Users/me/code")
+    assert ground_at("/Users/me/code") == YARD
+    assert usual_path("/System/Volumes/Data/Users/me/x") == "/Users/me/x"
+    assert usual_path("/System/Volumes/Data/other") == "/System/Volumes/Data/other"
+    assert usual_path("/Users/me") == "/Users/me"
+}
+
+test "marks come from exact file names" {
+    assert mark_of("package.json") == PACKAGE_JSON
+    assert mark_of("Package.json") == 0
+    assert mark_of("Cargo.toml") == CARGO
+    assert mark_of(".git") == GIT
+}
+
+fn listed(id: u32, marks: u32, items: Vec<Found>) -> Filled { Filled { id, list: Listing { marks, items: items.clone() } } }
+
+/// A web project with 9 MB installed and 1 MB of its own.
+fn web_tree() -> Tree {
+    let t = Tree.with_root("/Users/me/code", .Dir)
+    apply(mut t, Batch { scan: 1, done: false, filled: [listed(0u32, 0, [Found { name: "web", size: 0, dir: true }])] })
+    apply(mut t, Batch { scan: 1, done: false, filled: [listed(1u32, PACKAGE_JSON, [Found { name: "node_modules", size: 0, dir: true }, Found { name: "logo.png", size: 1_000_000, dir: false }])] })
+    apply(mut t, Batch { scan: 1, done: true, filled: [listed(2u32, 0, [Found { name: "big.js", size: 9_000_000, dir: false }])] })
+    t
+}
+
+test "a scan adds up what can go, and moving it takes it out again" {
+    let t = web_tree()
+    assert t.finds == [2u32]
+    assert t.nodes[2].sort == .Node && t.nodes[4].tint && !t.nodes[3].tint
+    assert t.nodes[0].size == 10_000_000 && t.nodes[0].junk == 9_000_000
+    t.cut(2u32)
+    assert t.nodes[0].size == 1_000_000 && t.nodes[0].junk == 0 && t.nodes[0].count == 1
+    assert t.nodes[2].size == 0 && t.ranked(1u32) == [3u32]
+}
+
+test "liquid fills shapes to their real share and always comes to rest" {
+    let wants = plan(web_tree(), 0u32, 7, VIEW)
+    assert (wants[0].level - 0.9).abs() < 0.001
+    let st = Stage { area: VIEW }
+    st.show(wants, .Swap)
+    st.set_clean(true)
+    st.splash(300.0, 300.0, 40.0, 30)
+    assert settle(mut st) < 1200
+    assert st.beads.len() == 0 && (st.items[0].level.x - 0.9).abs() < 0.001
+    // Half full by area is half way up a circle.
+    assert (fill_height(0.5) - 1.0).abs() < 0.01
+}

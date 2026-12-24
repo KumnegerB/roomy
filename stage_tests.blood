@@ -8,6 +8,9 @@ fn sample_tree() -> Tree {
     let d = t.add(a, "d", .File)
     let e = t.add(c, "e", .File)
     let f = t.add(b, "node_modules", .Dir)
+    t.settle_folder(0u32, 0)
+    t.settle_folder(b, PACKAGE_JSON)
+    t.settle_folder(f, 0)
     let g = t.add(f, "g", .File)
     t.grow(d, 3000, 1)
     t.grow(e, 3000, 1)
@@ -35,7 +38,7 @@ test "a spring always arrives, however big the number" {
 }
 
 test "rings fill the circle and children stay inside their parent" {
-    let wants = plan(sample_tree(), 0u32, false, 7, VIEW)
+    let wants = plan(sample_tree(), 0u32, 7, VIEW)
     let first: f32 = 0.0
     for w in wants { if w.depth == 1 { first += w.p[DA] } }
     assert (first - TAU).abs() < 0.001
@@ -43,7 +46,7 @@ test "rings fill the circle and children stay inside their parent" {
 }
 
 test "what can be rebuilt colors everything inside it" {
-    for w in plan(sample_tree(), 0u32, false, 7, VIEW) {
+    for w in plan(sample_tree(), 0u32, 7, VIEW) {
         if w.name == "g" || w.name == "node_modules" { assert w.ink == ORANGE }
         if w.name == "e" { assert w.ink == BLUE }
     }
@@ -52,16 +55,16 @@ test "what can be rebuilt colors everything inside it" {
 test "opening a folder and coming back ends where it began" {
     let t = sample_tree()
     let st = Stage { area: VIEW, form: .Rings }
-    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    st.show(plan(t, 0u32, 7, VIEW), .Swap)
     assert settle(mut st) < 1200
     let before = st.items.len()
-    st.show(plan(t, 1u32, false, 7, VIEW), .Zoom)
+    st.show(plan(t, 1u32, 7, VIEW), .Zoom)
     assert settle(mut st) < 1200
     assert st.root == key_of(t, 1u32, 7)
-    st.show(plan(t, 0u32, false, 7, VIEW), .Zoom)
+    st.show(plan(t, 0u32, 7, VIEW), .Zoom)
     assert settle(mut st) < 1200
     assert st.items.len() == before
-    for w in plan(t, 0u32, false, 7, VIEW) {
+    for w in plan(t, 0u32, 7, VIEW) {
         let i = st.item(w.key) ?? 999
         assert i < st.items.len()
         for k in 0..CX { assert (st.items[i].p[k].x - w.p[k]).abs() < 0.1 }
@@ -71,7 +74,7 @@ test "opening a folder and coming back ends where it began" {
 test "bubbles come to rest without overlapping, and a click finds the right one" {
     let t = sample_tree()
     let st = Stage { area: VIEW }
-    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    st.show(plan(t, 0u32, 7, VIEW), .Swap)
     assert settle(mut st) < 1200
     let a = st.items[st.item(key_of(t, 1u32, 7)) ?? 0]
     let b = st.items[st.item(key_of(t, 2u32, 7)) ?? 0]
@@ -87,7 +90,7 @@ test "bubbles come to rest without overlapping, and a click finds the right one"
 test "dragging a bubble moves it and is not a click" {
     let t = sample_tree()
     let st = Stage { area: VIEW }
-    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    st.show(plan(t, 0u32, 7, VIEW), .Swap)
     let _ = settle(mut st)
     let i = st.item(key_of(t, 2u32, 7)) ?? 0
     let x = st.items[i].p[CX].x
@@ -102,16 +105,16 @@ test "dragging a bubble moves it and is not a click" {
 test "a refresh with the same numbers doesn't set the bubbles moving" {
     let t = sample_tree()
     let st = Stage { area: VIEW }
-    st.show(plan(t, 0u32, false, 0, VIEW), .Swap)
+    st.show(plan(t, 0u32, 0, VIEW), .Swap)
     let _ = settle(mut st)
-    st.show(plan(t, 0u32, false, 0, VIEW), .Same)
+    st.show(plan(t, 0u32, 0, VIEW), .Same)
     assert settle(mut st) <= 2
 }
 
 test "what the list lights up stays lit while things move" {
     let t = sample_tree()
     let st = Stage { area: VIEW }
-    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    st.show(plan(t, 0u32, 7, VIEW), .Swap)
     let key = key_of(t, 1u32, 7)
     st.px = -1.0
     st.set_hover(.Some(key))

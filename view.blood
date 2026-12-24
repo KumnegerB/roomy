@@ -20,6 +20,16 @@ pub enum Msg {
     Rescan
     Places
     Reveal
+    /// Start or stop cleaning up.
+    Clean(bool)
+    /// Show only one sort of folder, or all again.
+    Only(Sort)
+    /// Tick a folder, or untick it.
+    Pick(u32)
+    PickAll
+    Review(bool)
+    /// Move everything ticked to the Trash.
+    Move
     /// Pick up what the workers have finished.
     Poll
     /// Ask for a fresh memory reading.
@@ -50,6 +60,22 @@ pub struct State {
     /// Draws a dot where the pointer is, for recordings.
     pointer: bool = false
     selected: Option<u32> = .None
+    /// Cleaning up: the side panel lists what can go.
+    clean: bool = false
+    /// Checking the paths before anything moves.
+    review: bool = false
+    /// `Keep` shows every sort.
+    only: Sort = .Keep
+    picks: Vec<u32> = []
+    /// What the list shows, largest first, and what each sort adds up to.
+    finds: Vec<u32> = []
+    sums: [u64; 12] = [0; 12]
+    /// Folders on their way to the Trash, and how the ones before them went.
+    leaving: u64 = 0
+    moved: u64 = 0
+    failed: u64 = 0
+    /// How the last cleanup went.
+    news: str = ""
     width: f32 = 1180.0
     height: f32 = 760.0
 }
@@ -78,11 +104,16 @@ fn State.note(s: State, it: Item) -> str {
 // Fills are dark enough for white labels, and stay apart for color-blind viewers.
 const BLUE: u32 = 0x2a6fc9u32
 const ORANGE: u32 = 0xc2521au32
+/// The empty part of something that can be cleaned up.
+const VESSEL: u32 = 0x43221au32
 const TEAL: u32 = 0x008675u32
 const GRAY: u32 = 0x47474fu32
 /// The disc in the middle of the rings.
 const CORE: u32 = 0x15171du32
 const BACK: u32 = 0x0b0c10u32
+
+/// How many folders the cleanup list shows.
+pub const LISTED: u64 = 80
 
 const LIST_W: f32 = 272.0
 const EDGE: f32 = 14.0
@@ -99,12 +130,11 @@ fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
 
 /// Meaning sets the color, never rank: blue for things you put there, orange for things that can be
 /// rebuilt, teal for macOS.
-fn fill_of(t: Tree, id: u32, inherited: bool) -> u32 {
+pub fn fill_of(t: Tree, id: u32) -> u32 {
     let n = t.nodes[id.to_u64()]
     match n.kind {
-        .Dir => if inherited || is_rebuildable(n.name) { ORANGE } else { BLUE }
-        .File => if inherited { ORANGE } else { BLUE }
-        .Small => if inherited { ORANGE } else { GRAY }
+        .Dir | .File => if n.tint { ORANGE } else { BLUE }
+        .Small => if n.tint { ORANGE } else { GRAY }
         .App => BLUE
         .System => TEAL
         .Proc => if t.nodes[n.parent.to_u64()].kind is .System { TEAL } else { BLUE }
@@ -118,12 +148,6 @@ fn percent(part: u64, whole: u64) -> str {
 }
 
 fn can_open(t: Tree, id: u32) -> bool { t.nodes[id.to_u64()].kids.len() > 0 }
-
-/// Whether anything from the root down to `id` can be rebuilt, which makes its contents so too.
-pub fn is_tinted(t: Tree, id: u32) -> bool {
-    for up in t.trail(id) { if t.nodes[up.to_u64()].kind is .Dir && is_rebuildable(t.nodes[up.to_u64()].name) { return true } }
-    false
-}
 
 fn nice_root(s: State, path: str) -> str {
     for i in 0..PLACE_NAMES.len() { if path == place_path(s.home, i) { return PLACE_NAMES[i] } }
@@ -162,6 +186,7 @@ fn glass(radius: f32) -> ui.Style {
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.key(.Escape, ui.Mods {}, .Up)
     v.key(.Backspace, ui.Mods {}, .Up)
+    v.key(.Char { ch: 99u32 }, ui.Mods {}, .Clean(!s.clean))
     v.key(.Char { ch: 49u32 }, ui.Mods {}, .Shape(.Rings))
     v.key(.Char { ch: 50u32 }, ui.Mods {}, .Shape(.Blocks))
     v.key(.Char { ch: 51u32 }, ui.Mods {}, .Shape(.Bubbles))
@@ -185,7 +210,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         if s.starting() {
             draw_welcome(s, mut v)
         } else {
-            draw_panel(s, mut v)
+            if s.clean && s.tab is .Disk { draw_clean(s, mut v) } else { draw_panel(s, mut v) }
             draw_path(s, mut v)
             draw_tip(s, mut v)
         }
@@ -244,8 +269,10 @@ fn draw_panel(s: State, mut v: ui.View<Msg>) {
     let small_text = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
     let kids = if disk { s.disk.ranked(s.disk_at).len() } else { s.mem.ranked(s.mem_at).len() }
     let rows: f32 = if kids == 0 { 34.0 } else if kids > 80 { 3074.0 } else { kids.to_f32() * 38.0 }
+    let offer = disk && s.disk.nodes[0].junk > 0
+    let told = disk && s.news.len() > 0
     // The panel is as tall as what it lists, up to the height of the window.
-    let tall = v.spring("panel-h", small((if disk { 92.0 } else { 144.0 }) + rows, s.height - HEAD_H - 4.0 - EDGE), ui.motion.REFLOW)
+    let tall = v.spring("panel-h", small((if disk { 92.0 } else { 144.0 }) + (if offer { 46.0 } else { 0.0 }) + (if told { 34.0 } else { 0.0 }) + rows, s.height - HEAD_H - 4.0 - EDGE), ui.motion.REFLOW)
     v.stack("panel-at", layer(s.width - LIST_W - EDGE, HEAD_H + 4.0)) { mut v =>
         v.col("panel", ui.Box { w: .Fixed(LIST_W), h: .Fixed(tall), style: v.style(ui.Style { fade_enter: true, clip_children: true, ..glass(18.0) }), pad: ui.Insets { left: 8.0, top: 14.0, right: 8.0, bottom: 8.0 } }) { mut v =>
             v.col("sum", ui.Box { gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 } }) { mut v =>
@@ -259,6 +286,8 @@ fn draw_panel(s: State, mut v: ui.View<Msg>) {
                     v.text("cached", "${human(s.totals.cached, 1024)} more is cache, freed when needed", small_text)
                 }
             }
+            if told { v.text("news", s.news, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(rgb(0xffc48au32)), pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 }, fade_enter: true })) }
+            if offer { big_button(mut v, "clean", "Clean up", human(s.disk.nodes[0].junk, 1000), true, .Clean(true)) }
             if disk { draw_rows(s, s.disk, s.disk_at, mut v) } else { draw_rows(s, s.mem, s.mem_at, mut v) }
         }
     }
@@ -287,7 +316,6 @@ pub fn State.space(s: State) -> u64 { if s.root.len() == 0 { 1 } else { s.scan +
 fn draw_rows(s: State, tree: Tree, at: u32, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
     let ranked = tree.ranked(at)
-    let inherited = s.tab is .Disk && is_tinted(tree, at)
     let whole = tree.nodes[at.to_u64()].size.to_f64()
     let name_font = ui.Font.sized(12.5, ui.FACE_REGULAR)
     v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -314,8 +342,13 @@ fn draw_rows(s: State, tree: Tree, at: u32, mut v: ui.View<Msg>) {
                     v.text("size", human(n.size, s.step()), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
                 }
                 let bar = v.spring("bar", (LIST_W - 36.0) * (n.size.to_f64() / whole).to_f32(), ui.motion.REFLOW)
-                let ink = ui.Color.over_srgb(rgb(fill_of(tree, id, inherited)), rgb(0xffffffu32), 0.14)
-                v.rect("bar", ui.Box { w: .Fixed(large(bar, 2.0)), h: .Fixed(3.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(ink) }) })
+                let ink = ui.Color.over_srgb(rgb(fill_of(tree, id)), rgb(0xffffffu32), 0.14)
+                // The orange end of a bar is what can go.
+                let part = if n.tint { 0.0 } else { bar * part_of(n.junk, n.size) }
+                v.row("bars", ui.Box { h: .Fixed(3.0), gap: if part > 1.0 { 1.0 } else { 0.0 } }) { mut v =>
+                    v.rect("bar", ui.Box { w: .Fixed(large(bar - part, 2.0)), h: .Fixed(3.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(ink) }) })
+                    if part > 1.0 { v.rect("part", ui.Box { w: .Fixed(part), h: .Fixed(3.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(rgb(MOLTEN)) }) }) }
+                }
             }
             v.on_input({ move e =>
                 match e.kind {
@@ -344,7 +377,7 @@ fn draw_path(s: State, mut v: ui.View<Msg>) {
             v.space()
             if disk {
                 legend(mut v, "Files", BLUE)
-                legend(mut v, "Can usually be rebuilt", ORANGE)
+                legend(mut v, "Can be rebuilt", ORANGE)
             } else {
                 legend(mut v, "Apps", BLUE)
                 legend(mut v, "macOS", TEAL)
@@ -386,6 +419,10 @@ fn draw_tip(s: State, mut v: ui.View<Msg>) {
     let foot_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
     let whole = st.items[st.item(st.root) ?? i].size
     let line = "${human(it.size, s.step())}  ·  ${percent(it.size, whole)}"
+    if disk && it.node != NO_NODE && it.node.to_u64() < s.disk.nodes.len() {
+        let n = s.disk.nodes[it.node.to_u64()]
+        if n.sort != .Keep { line = "${line}  ·  ${n.sort.remedy()}" } else if n.junk > 0 && !n.tint { line = "${line}  ·  ${human(n.junk, 1000)} can be rebuilt" }
+    }
     let place = if disk && it.node != NO_NODE && it.node.to_u64() < s.disk.nodes.len() { tail_clip(s.disk.path(s.disk.nodes[it.node.to_u64()].parent), 44) } else { "" }
     let name = clip(it.name, 44)
     let w = large(v.measure_text(name, head_font), large(v.measure_text(line, foot_font), v.measure_text(place, foot_font))) + 26.0
@@ -415,5 +452,193 @@ fn legend(mut v: ui.View<Msg>, label: str, color: u32) {
     v.row(label, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
         v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
         v.text("label", label, text)
+    }
+}
+
+/// A wide button with a name on the left and an amount on the right.
+fn big_button(mut v: ui.View<Msg>, key: str, label: str, amount: str, live: bool, msg: Msg) {
+    let ink = rgb(if live { 0xffffffu32 } else { 0x8a8a92u32 })
+    let face = v.style(ui.Style {
+        radius: 10.0, animate: true, fade_enter: true, pad: ui.Insets.xy(12.0, 0.0), border_w: 0.5, border: .Some(ui.Color.from_rgb(0xffd9a8u32, if live { 0.35 } else { 0.08 }))
+        bg: .Some(if live { rgb(0xb84a14u32) } else { ui.Color.from_rgb(0xffffffu32, 0.06) }), hover_bg: .Some(if live { rgb(0xd05c1eu32) } else { ui.Color.from_rgb(0xffffffu32, 0.06) }), pressed_bg: .Some(if live { rgb(0x963a0eu32) } else { ui.Color.from_rgb(0xffffffu32, 0.06) })
+        shadow_blur: if live { 16.0 } else { 0.0 }, shadow_alpha: if live { 0.35 } else { 0.0 }
+    })
+    v.col("${key}-room", ui.Box { h: .Fixed(46.0), pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 10.0 } }) { mut v =>
+        v.row(key, ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style: face }) { mut v =>
+            if live { v.on_click(msg) }
+            v.text("label", label, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink) }))
+            v.space()
+            v.text("amount", amount, v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(ink) }))
+        }
+    }
+}
+
+fn small_button(mut v: ui.View<Msg>, key: str, label: str, msg: Msg) {
+    v.button_styled(key, label, v.style(ui.Style {
+        color: .Some(rgb(0xd6d6dcu32)), hover_color: .Some(rgb(0xffffffu32)), bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.07)), hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), radius: 9.0, pad: ui.Insets.xy(10.0, 5.0)
+    }), msg)
+}
+
+pub fn State.is_picked(s: State, id: u32) -> bool {
+    for p in s.picks { if p == id { return true } }
+    false
+}
+
+pub fn State.picked_size(s: State) -> u64 {
+    let sum: u64 = 0
+    for p in s.picks { sum += s.disk.nodes[p.to_u64()].size }
+    sum
+}
+
+/// What a folder belongs to: the project around it, or the tool that made it.
+fn owner_of(s: State, id: u32) -> str {
+    let up = s.disk.nodes[id.to_u64()].parent
+    if up == NO_NODE { "" } else if up == 0u32 { nice_root(s, s.disk.nodes[0].name) } else { s.disk.nodes[up.to_u64()].name.clone() }
+}
+
+/// The key of a folder on the stage, or of the closest thing around it that is showing.
+fn State.key_near(s: State, id: u32) -> u64 {
+    let at = id
+    while at != NO_NODE {
+        let key = s.key_for(s.disk, at)
+        if s.stage.item(key) is .Some(i) { if s.stage.items[i].show[s.stage.form.index()] { return key } }
+        at = s.disk.nodes[at.to_u64()].parent
+    }
+    s.key_for(s.disk, id)
+}
+
+/// The side panel while cleaning up: what can go, sort by sort, then folder by folder.
+fn draw_clean(s: State, mut v: ui.View<Msg>) {
+    if s.disk.nodes.len() == 0 { return }
+    let t = ui.Theme.dark()
+    let title = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let big = v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let quiet = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted), pad: ui.Insets.xy(10.0, 6.0) })
+    let sorts: u64 = 0
+    for x in s.sums { if x > 0 { sorts += 1 } }
+    let listed: f32 = if s.review { s.picks.len().to_f32() * 62.0 } else { sorts.to_f32() * 32.0 + 40.0 + (if s.finds.len() > LISTED { LISTED } else { s.finds.len() }).to_f32() * 44.0 }
+    let tall = v.spring("panel-h", small(118.0 + listed + 74.0, s.height - HEAD_H - 4.0 - EDGE), ui.motion.REFLOW)
+    v.stack("panel-at", layer(s.width - LIST_W - EDGE, HEAD_H + 4.0)) { mut v =>
+        v.col("clean-panel", ui.Box { w: .Fixed(LIST_W), h: .Fixed(tall), style: v.style(ui.Style { fade_enter: true, clip_children: true, ..glass(18.0) }), pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 2.0 } }) { mut v =>
+            v.col("sum", ui.Box { gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 10.0 } }) { mut v =>
+                v.row("top", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+                    v.text("name", if s.review { "Move to the Trash?" } else { "Can be rebuilt" }, title)
+                    v.space()
+                    if s.leaving == 0 { small_button(mut v, "back", if s.review { "Back" } else { "Done" }, if s.review { .Review(false) } else { .Clean(false) }) }
+                }
+                let sum = if s.review { s.picked_size() } else { s.disk.nodes[0].junk }
+                let shown = v.spring("total", (sum.to_f64() / 1000.0).to_f32(), ui.motion.SETTLE)
+                v.text("total", human((large(shown, 0.0).to_f64() * 1000.0).to_u64(), 1000), big)
+            }
+            if s.review { draw_review(s, mut v) } else { draw_finds(s, mut v) }
+            if s.review {
+                v.text("safe", if s.leaving > 0 { "Moving, ${s.leaving} to go…" } else { "Kept there until you empty the Trash." }, quiet)
+                big_button(mut v, "move", if s.picks.len() == 1 { "Move 1 folder" } else { "Move ${s.picks.len()} folders" }, human(s.picked_size(), 1000), s.leaving == 0, .Move)
+            } else {
+                v.text("hint", if s.scanning { "Still scanning…" } else if s.news.len() > 0 && s.picks.len() == 0 { s.news } else { "Tick what you don't need right now." }, quiet)
+                big_button(mut v, "review", if s.picks.len() == 0 { "Nothing ticked" } else { "Review ${s.picks.len()}" }, if s.picks.len() == 0 { "" } else { human(s.picked_size(), 1000) }, s.picks.len() > 0 && !s.scanning, .Review(true))
+            }
+        }
+    }
+}
+
+fn draw_finds(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let name_font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    let foot_font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+    let label = v.style(ui.Style { font: name_font, color: .Some(rgb(0xffffffu32)) })
+    let amount = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(rgb(0xe6e6eau32)) })
+    let foot = v.style(ui.Style { font: foot_font, color: .Some(t.muted) })
+    let most: u64 = 1
+    for x in s.sums { if x > most { most = x } }
+    let order: Vec<u64> = []
+    for i in 0..SORT_COUNT { if s.sums[i] > 0 { order.push(i) } }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => s.sums[b].cmp(s.sums[a]) }
+    v.scroll("finds", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for i in order {
+            let k = SORTS[i]
+            let on = s.only == k
+            let faded = s.only != .Keep && !on
+            let full = LIST_W - 20.0
+            let bar = v.spring("sort${i}", full * (s.sums[i].to_f64() / most.to_f64()).to_f32(), ui.motion.REFLOW)
+            v.col("s${i}", ui.Box { h: .Fixed(32.0), pad: ui.Insets { left: 2.0, top: 0.0, right: 2.0, bottom: 4.0 }, style: v.style(ui.Style { opacity: if faded { 0.45 } else { 1.0 }, animate: true }) }) { mut v =>
+                v.stack("tube", ui.Box { w: .Fixed(full), h: .Fixed(28.0), style: v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(rgb(0x2a1812u32)), hover_bg: .Some(rgb(0x3a2118u32)), border_w: if on { 1.5 } else { 0.5 }, border: .Some(ui.Color.from_rgb(0xffd9a8u32, if on { 0.9 } else { 0.14 })) }) }) { mut v =>
+                    v.on_click(.Only(k))
+                    v.rect("fill", ui.Box { w: .Fixed(large(bar, 4.0)), h: .Fixed(28.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(rgb(0xb84a14u32)) }) })
+                    v.row("line", ui.Box { w: .Fixed(full), h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        v.text("label", k.label(), label)
+                        v.space()
+                        v.text("size", human(s.sums[i], 1000), amount)
+                    }
+                }
+            }
+        }
+        v.row("tools", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets { left: 10.0, top: 4.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+            v.text("count", if s.finds.len() == 1 { "1 folder" } else { "${commas(s.finds.len())} folders" }, foot)
+            v.space()
+            if s.finds.len() > 0 && !s.scanning { small_button(mut v, "all", if s.picks.len() > 0 { "Clear" } else { "Tick all" }, .PickAll) }
+        }
+        for n in 0..s.finds.len() {
+            if n >= LISTED { break }
+            let id = s.finds[n]
+            let node = s.disk.nodes[id.to_u64()]
+            let near = s.key_near(id)
+            let on = s.is_picked(id)
+            let row = v.style(ui.Style {
+                radius: 9.0, pad: ui.Insets.xy(8.0, 0.0), animate: true, fade_enter: true, bg: .Some(ui.Color.from_rgb(0xffffffu32, if on { 0.07 } else { 0.0 }))
+                hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.10)), pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14))
+            })
+            v.row("f${id}", ui.Box { h: .Fixed(44.0), gap: 10.0, align: .Center, style: row }) { mut v =>
+                v.on_click(.Pick(id))
+                tick(mut v, on)
+                v.col("what", ui.Box { w: .Fixed(LIST_W - 126.0), gap: 1.0 }) { mut v =>
+                    one_line(mut v, "name", owner_of(s, id), LIST_W - 126.0, name_font, label)
+                    one_line(mut v, "sub", node.name, LIST_W - 126.0, foot_font, foot)
+                }
+                v.space()
+                v.text("size", human(node.size, 1000), amount)
+            }
+            v.on_input({ move e =>
+                match e.kind {
+                    .Move => if s.stage.hover == .Some(near) { .Pass } else { .Send(.Over(near)) }
+                    .Leave => .Send(.Off)
+                    _ => .Pass
+                }
+            })
+        }
+        if s.finds.len() > LISTED { v.text("more", "and ${commas(s.finds.len() - LISTED)} smaller", v.style(ui.Style { font: foot_font, color: .Some(t.muted), pad: ui.Insets.xy(10.0, 8.0) })) }
+    }
+}
+
+fn tick(mut v: ui.View<Msg>, on: bool) {
+    let face = v.style(ui.Style {
+        radius: 5.0, animate: true, bg: .Some(if on { rgb(MOLTEN) } else { ui.Color.from_rgb(0xffffffu32, 0.04) }), border_w: 1.0, border: .Some(if on { rgb(CREST) } else { ui.Color.from_rgb(0xffffffu32, 0.32) })
+    })
+    v.stack("tick", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, justify: .Center, style: face }) { mut v =>
+        if on { v.text("mark", "✓", v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(0x2a1006u32)) })) }
+    }
+}
+
+/// Every path in full, before anything moves.
+fn draw_review(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let name_font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    let foot = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let label = v.style(ui.Style { font: name_font, color: .Some(rgb(0xffffffu32)) })
+    let amount = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(rgb(0xe6e6eau32)) })
+    v.scroll("review", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        for id in s.picks {
+            let node = s.disk.nodes[id.to_u64()]
+            v.col("p${id}", ui.Box { h: .Fixed(62.0), gap: 2.0, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { fade_enter: true }) }) { mut v =>
+                v.row("line", ui.Box { h: .Fixed(17.0), align: .Center }) { mut v =>
+                    one_line(mut v, "name", node.name, LIST_W - 120.0, name_font, label)
+                    v.space()
+                    v.text("size", human(node.size, 1000), amount)
+                }
+                v.text("path", tail_clip(usual_path(s.disk.path(node.parent)), 40), foot)
+                v.text("remedy", node.sort.remedy(), v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(rgb(0xffb574u32)) }))
+            }
+        }
     }
 }

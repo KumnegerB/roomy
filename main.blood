@@ -1,4 +1,4 @@
-/// Roomy: see what is using your disk and your memory.
+/// Roomy: see what is using your disk and your memory, and clean up what can be rebuilt.
 ///
 /// `roomy` opens the window. `roomy FOLDER` scans that folder right away.
 /// `roomy --script (start | memory | FOLDER) [STEP...]` runs off screen and takes each step in turn:
@@ -26,13 +26,98 @@ fn sync(mut s: State, change: Change) {
     let space = s.space()
     if s.starting() {
         s.stage.set_form(.Bubbles)
-        s.stage.show(plan(s.places, 0u32, false, space, area), change)
+        s.stage.show(plan(s.places, 0u32, space, area), change)
     } else if s.tab is .Disk {
         s.stage.set_form(s.disk_form)
-        s.stage.show(plan(s.disk, s.disk_at, is_tinted(s.disk, s.disk_at), space, area), change)
+        s.stage.show(plan(s.disk, s.disk_at, space, area), change)
+        if s.clean { mark(mut s) }
     } else {
         s.stage.set_form(s.mem_form)
-        if s.mem.nodes.len() > 0 { s.stage.show(plan(s.mem, s.mem_at, false, 0, area), change) }
+        if s.mem.nodes.len() > 0 { s.stage.show(plan(s.mem, s.mem_at, 0, area), change) }
+    }
+}
+
+/// Works out what the cleanup list shows. Not worth doing on every frame.
+fn refresh(mut s: State) {
+    s.sums = [0; 12]
+    let out: Vec<u32> = []
+    for id in s.disk.finds {
+        let n = s.disk.nodes[id.to_u64()]
+        s.sums[n.sort.index()] += n.size
+        // Thousands of tiny ones would only be noise.
+        if n.size >= 1_000_000 && (s.only == .Keep || s.only == n.sort) { out.push(id) }
+    }
+    out.sort_by { (a: u32, b: u32) -> std.Ordering => s.disk.nodes[b.to_u64()].size.cmp(s.disk.nodes[a.to_u64()].size) }
+    s.finds = move out
+    mark(mut s)
+}
+
+/// Shows on the stage what is ticked.
+fn mark(mut s: State) {
+    for i in 0..s.stage.items.len() {
+        let on = false
+        let node = s.stage.items[i].node
+        if s.clean && s.tab is .Disk && s.stage.items[i].live && node != NO_NODE && node.to_u64() < s.disk.nodes.len() { on = s.is_picked(node) }
+        if s.stage.items[i].picked != on {
+            s.stage.items[i].picked = on
+            if on { s.stage.items[i].stir = 1.0; s.stage.items[i].swing += 1.6 }
+            s.stage.busy = true
+        }
+    }
+}
+
+fn set_clean(mut s: State, on: bool) {
+    if s.starting() || !(s.tab is .Disk) || s.leaving > 0 { return }
+    s.clean = on
+    s.review = false
+    s.only = .Keep
+    s.picks.clear()
+    if on { s.news = ""; s.selected = .None }
+    s.stage.set_clean(on)
+    refresh(mut s)
+}
+
+/// Sends everything that was ticked and reviewed to the Trash.
+fn move_picks(mut s: State, errands: std.sync.Channel<Errand>) {
+    if s.scanning || !s.review || s.leaving > 0 || s.picks.len() == 0 { return }
+    s.moved = 0
+    s.failed = 0
+    s.leaving = s.picks.len()
+    for id in s.picks {
+        let n = s.disk.nodes[id.to_u64()]
+        let _ = errands.send(.Trash { id, scan: s.scan, path: s.disk.path(id), sort: n.sort, ground: n.ground })
+    }
+}
+
+/// One folder has moved, or couldn't.
+fn settle_move(mut s: State, o: Outcome) {
+    if s.leaving > 0 { s.leaving -= 1 }
+    if o.scan != s.scan { return }
+    if o.problem.len() > 0 {
+        s.failed += 1
+    } else {
+        s.moved += s.disk.nodes[o.id.to_u64()].size
+        // It bursts where it was, or where the thing around it is.
+        if s.stage.item(s.key_near(o.id)) is .Some(i) {
+            let it = s.stage.items[i]
+            let (x, y) = middle(s.stage, it)
+            s.stage.splash(x, y, within(s.stage.halo_of(it) * 0.8, 20.0, 160.0), 34)
+        }
+        // Step out of a folder that is gone.
+        let inside = false
+        for step in s.disk.trail(s.disk_at) { if step == o.id { inside = true } }
+        if inside { s.disk_at = s.disk.nodes[o.id.to_u64()].parent }
+        s.disk.cut(o.id)
+        sync(mut s, if inside { .Zoom } else { .Same })
+        for i in 0..s.stage.items.len() { s.stage.items[i].stir = 1.0 }
+    }
+    if s.leaving == 0 {
+        s.news = if s.failed == 0 { "${human(s.moved, 1000)} is in the Trash. Empty it to get the space back." }
+            else if s.moved == 0 { "Nothing moved. ${o.problem}." }
+            else { "${human(s.moved, 1000)} is in the Trash. ${s.failed} couldn't be moved." }
+        s.picks.clear()
+        s.review = false
+        refresh(mut s)
     }
 }
 
@@ -43,6 +128,11 @@ fn begin_scan(mut s: State, path: str, jobs: std.sync.Channel<Job>) {
     s.disk = Tree.with_root(path, .Dir)
     s.disk_at = 0u32
     s.selected = .None
+    s.picks.clear()
+    s.finds.clear()
+    s.sums = [0; 12]
+    s.review = false
+    s.news = ""
     let _ = jobs.send(.Scan { path: path.clone(), scan: s.scan })
 }
 
@@ -65,7 +155,8 @@ fn play(step: str, w: ui.Window) needs { ui.WindowHost } {
 }
 
 /// Takes whatever the background workers have finished.
-fn collect(mut s: State, found: std.sync.Channel<Batch>, readings: std.sync.Channel<MemSample>) {
+fn collect(mut s: State, found: std.sync.Channel<Batch>, readings: std.sync.Channel<MemSample>, outcomes: std.sync.Channel<Outcome>) {
+    while outcomes.try_recv() is .Ok(o) { settle_move(mut s, o) }
     let grew = false
     let ended = false
     let started = std.perf.now_ns()
@@ -81,7 +172,7 @@ fn collect(mut s: State, found: std.sync.Channel<Batch>, readings: std.sync.Chan
     if grew && s.tab is .Disk && !s.starting() {
         // A growing picture is laid out again a few times a second, and springs fill in between.
         s.since += 1
-        if ended || s.since >= 4 { s.since = 0; sync(mut s, .Same) }
+        if ended || s.since >= 4 { s.since = 0; sync(mut s, .Same); if s.clean || ended { refresh(mut s) } }
     }
     while readings.try_recv() is .Ok(m) {
         s.asked = false
@@ -157,10 +248,11 @@ fn reveal(s: State) needs { std.sys.Process } {
     let _ = try { std.sys.Process.run(cmd)?.stdout } catch { _ => "" }
 }
 
-fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>) needs { std.sys.Process } {
+fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>, errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) needs { std.sys.Process } {
     match msg {
         .Show(tab) => {
-            if tab == s.tab { return }
+            if tab == s.tab || s.leaving > 0 { return }
+            if s.clean { set_clean(mut s, false) }
             s.tab = tab
             s.selected = .None
             if tab is .Memory { measure(mut s, asks) }
@@ -175,16 +267,37 @@ fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.C
         .Point { what, x, y } => { if s.stage.touch(what, x, y) is .Some(key) { choose(mut s, key, jobs) } }
         .Over(key) => { s.stage.px = -1.0; s.stage.set_hover(.Some(key)) }
         .Off => s.stage.set_hover(.None)
-        .Up => go_up(mut s)
-        .Rescan => { begin_scan(mut s, s.root.clone(), jobs); sync(mut s, .Swap) }
-        .Places => { s.root = ""; s.scan += 1; s.scanning = false; s.selected = .None; sync(mut s, .Swap) }
+        // Esc leaves the review first, then the cleanup, then the folder.
+        .Up => if s.leaving > 0 { } else if s.review { s.review = false } else if s.clean && s.disk_at == 0u32 { set_clean(mut s, false) } else { go_up(mut s) }
+        .Rescan => { if s.leaving > 0 { return } ; begin_scan(mut s, s.root.clone(), jobs); sync(mut s, .Swap) }
+        .Places => { if s.leaving > 0 { return } ; if s.clean { set_clean(mut s, false) } ; s.root = ""; s.scan += 1; s.scanning = false; s.selected = .None; sync(mut s, .Swap) }
         .Reveal => reveal(s)
-        .Poll => collect(mut s, found, readings)
+        .Clean(on) => set_clean(mut s, on)
+        .Only(k) => { s.only = if s.only == k { .Keep } else { k }; refresh(mut s) }
+        .Pick(id) => {
+            if s.scanning || s.leaving > 0 { return }
+            let kept: Vec<u32> = []
+            for p in s.picks { if p != id { kept.push(p) } }
+            if kept.len() == s.picks.len() { kept.push(id) }
+            s.picks = move kept
+            mark(mut s)
+        }
+        .PickAll => {
+            if s.scanning || s.leaving > 0 { return }
+            if s.picks.len() > 0 { s.picks.clear() } else {
+                // Only what the list shows, so nothing gets ticked unseen.
+                for id in s.finds { if s.picks.len() < LISTED { s.picks.push(id) } }
+            }
+            mark(mut s)
+        }
+        .Review(on) => { if s.leaving == 0 && !s.scanning { s.review = on && s.picks.len() > 0 } }
+        .Move => move_picks(mut s, errands)
+        .Poll => collect(mut s, found, readings, outcomes)
         .Measure => measure(mut s, asks)
     }
 }
 
-fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>) -> u8 needs { ui.WindowHost, std.sys.Process } {
+fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>, errands: std.sync.Channel<Errand>, outcomes: std.sync.Channel<Outcome>) -> u8 needs { ui.WindowHost, std.sys.Process } {
     let r = if shot { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
     defer r.close()
     let last = std.perf.now_ns()
@@ -199,14 +312,14 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
         { s, mut sh =>
             sh.window_with(ui.app.MAIN, TITLE, spec())
             // No timers while nothing is changing, so an idle window costs nothing.
-            if s.scanning { sh.every("scan", std.time.millis(16), .Poll) }
+            if s.scanning || s.leaving > 0 { sh.every("scan", std.time.millis(16), .Poll) }
             if s.tab is .Memory {
                 if s.asked { sh.every("read", std.time.millis(50), .Poll) }
                 sh.every("measure", std.time.millis(3000), .Measure)
             }
         },
         { _id, s, mut v => size = v.vp(); draw(s, mut v) },
-        { mut s, move m, mut _c => update(mut s, m, jobs, found, asks, readings) },
+        { mut s, move m, mut _c => update(mut s, m, jobs, found, asks, readings, errands, outcomes) },
     ) {
         if r.has_open_error(ui.app.MAIN) { return 2u8 }
         if size.w != s.width || size.h != s.height {
@@ -231,7 +344,7 @@ fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<
         r.wake_now()
         if hold > 0 { hold -= 1; continue }
         if resting {
-            let ready = if s.tab is .Disk { !s.scanning } else { s.mem.nodes.len() > 0 }
+            let ready = if s.tab is .Disk { !s.scanning && s.leaving == 0 } else { s.mem.nodes.len() > 0 }
             if !ready || s.stage.busy { continue }
             resting = false
         }
@@ -276,16 +389,23 @@ pub fn main() -> u8 {
             else if args[rest] != "start" { begin_scan(mut s, args[rest], jobs) }
             for i in rest + 1..args.len() { steps.push(args[i].clone()) }
         }
+        let errands: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+        let outcomes: std.sync.Channel<Outcome> = std.sync.Channel.new(0)
         let code: u8 = 0u8
         scope {
             let scanner = fork { scan_worker(jobs, found) }
             let memory = fork { memory_worker(asks, readings) }
-            code = run_window(mut s, shot, steps, jobs, found, asks, readings)
+            let mover = fork { trash_worker(errands, outcomes) }
+            code = run_window(mut s, shot, steps, jobs, found, asks, readings, errands, outcomes)
+            let _ = errands.send(.Stop)
             let _ = jobs.send(.Stop)
             let _ = asks.send(false)
             let _ = scanner.join()
+            let _ = mover.join()
             let _ = memory.join()
         }
+        std.sync.Channel.release(move errands)
+        std.sync.Channel.release(move outcomes)
         std.sync.Channel.release(move asks)
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move found)

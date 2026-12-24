@@ -73,6 +73,10 @@ pub struct Want {
     holds: bool = false
     /// Neighbors differ slightly in brightness.
     odd: bool = false
+    /// How much of it can be cleaned up, from 0 to 1.
+    level: f32 = 0.0
+    /// It can be cleaned up as a whole, or is part of something that can.
+    tint: bool = false
     p: [f32; 14]
 }
 
@@ -94,7 +98,21 @@ pub struct Item {
     hot: Glide = Glide {}
     /// Seconds before it starts to appear.
     wait: f32 = 0.0
+    tint: bool = false
+    /// Ticked for cleaning up.
+    picked: bool = false
+    /// How full of liquid it is.
+    level: Glide = Glide {}
+    /// How rough the surface is, from 0 to about 1. It always calms down.
+    stir: f32 = 0.0
+    /// Which way the surface leans, and how fast that changes.
+    tilt: f32 = 0.0
+    swing: f32 = 0.0
 }
+
+/// A drop of liquid in the air.
+@derive(Copy)
+pub struct Bead { x: f32, y: f32, vx: f32, vy: f32, r: f32, life: f32 }
 
 /// How the last layout becomes the next one.
 @derive(Copy, Eq)
@@ -137,6 +155,9 @@ pub struct Stage {
     clock: f32 = 0.0
     /// The last change was only new numbers, which deserve a small, quick move.
     gentle: bool = false
+    /// 1 while cleaning up, which turns everything else down.
+    clean: Glide = Glide {}
+    beads: Vec<Bead> = []
     /// macOS is set to reduce motion.
     still: bool = false
     busy: bool = true
@@ -189,7 +210,7 @@ pub fn key_of(tree: Tree, id: u32, space: u64) -> u64 {
 }
 
 /// Lays out everything from `root` down, four levels deep, in all three forms at once.
-pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<Want> {
+pub fn plan(tree: Tree, root: u32, space: u64, area: Rect) -> Vec<Want> {
     let out: Vec<Want> = []
     if area.w < 40.0 || area.h < 40.0 { return out }
     let reach = small(area.w, area.h) * 0.5
@@ -198,12 +219,11 @@ pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<
     let top = tree.nodes[root.to_u64()]
     out.push(Want {
         key: key_of(tree, root, space), node: root, depth: 0, name: top.name.clone(), size: top.size
-        ink: CORE, show: [true, false, false]
+        ink: CORE, show: [true, false, false], level: part_of(top.junk, top.size)
         p: [0.0, TAU, 0.0, 0.0, area.x, area.y, area.w, area.h, mx, my, reach, 0.0, 0.0, 0.0]
     })
     let whole = top.size.to_f64()
     if whole <= 0.0 { set_rings(mut out, reach); return out }
-    let warm: Vec<bool> = [tinted]
     let at: u64 = 0
     // Parents come before their children, so the list grows as it is walked.
     while at < out.len() {
@@ -216,9 +236,10 @@ pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<
         let kids: Vec<u32> = []
         let sizes: Vec<u64> = []
         let rest: u64 = 0
+        let rest_junk: u64 = 0
         for k in ranked {
             let size = tree.nodes[k.to_u64()].size
-            if kids.len() < most && size.to_f64() >= least { kids.push(k); sizes.push(size) } else { rest += size }
+            if kids.len() < most && size.to_f64() >= least { kids.push(k); sizes.push(size) } else { rest += size; rest_junk += tree.nodes[k.to_u64()].junk }
         }
         let hidden = ranked.len() - kids.len()
         // The layout needs largest first, and the leftovers can add up to a lot.
@@ -246,7 +267,6 @@ pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<
         let sum: f64 = 0.0
         for s in sizes { sum += s.to_f64() }
         let angle = pa[A0]
-        let was_warm = warm[at]
         for i in 0..kids.len() {
             let k = kids[i]
             let gone = k == NO_NODE
@@ -254,26 +274,18 @@ pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<
             let da = pa[DA] * share
             let b = if room && i < boxes.len() { boxes[i] } else { Rect { x: pa[BX], y: pa[BY], w: pa[BW], h: pa[BH] } }
             let r = std.f32.sqrt(share * area.w * area.h * 0.52 / PI)
-            let hot = was_warm || (!gone && tree.nodes[k.to_u64()].kind is .Dir && is_rebuildable(tree.nodes[k.to_u64()].name))
-            let ink: u32 = if gone { GRAY } else {
-                match tree.nodes[k.to_u64()].kind {
-                    .Dir | .File => if hot { ORANGE } else { BLUE }
-                    .Small => if hot { ORANGE } else { GRAY }
-                    .App => BLUE
-                    .System => TEAL
-                    .Proc => if tree.nodes[tree.nodes[k.to_u64()].parent.to_u64()].kind is .System { TEAL } else { BLUE }
-                }
-            }
+            let tint = if gone { tree.nodes[id.to_u64()].tint } else { tree.nodes[k.to_u64()].tint }
+            let ink = if gone { if tint { ORANGE } else { GRAY } } else { fill_of(tree, k) }
             out.push(Want {
                 key: if gone { mix_key(parent_key, 0x7e57u64) } else { key_of(tree, k, space) }
-                node: k, depth, size: sizes[i], ink, odd: i % 2 == 1
+                node: k, depth, size: sizes[i], ink, odd: i % 2 == 1, tint
+                level: part_of(if gone { rest_junk } else { tree.nodes[k.to_u64()].junk }, sizes[i])
                 name: if gone { "${commas(hidden)} more" } else { tree.nodes[k.to_u64()].name.clone() }
                 show: [da > 0.004, room && b.w > 3.0 && b.h > 3.0, depth == 1]
                 p: [angle, da, 0.0, 0.0, b.x, b.y, b.w, b.h
                     if depth == 1 { mx } else { pa[CX] }, if depth == 1 { my } else { pa[CY] }
                     if depth == 1 { within(r, 5.0, reach * 0.82) } else { 0.0 }, 0.0, 0.0, 0.0]
             })
-            warm.push(hot)
             angle += da
         }
         at += 1
@@ -282,6 +294,8 @@ pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<
     scatter(mut out, area)
     out
 }
+
+fn part_of(some: u64, all: u64) -> f32 { if all == 0 { 0.0 } else { within((some.to_f64() / all.to_f64()).to_f32(), 0.0, 1.0) } }
 
 /// Ring sizes depend on how deep the whole layout turned out to be.
 fn set_rings(mut wants: Vec<Want>, reach: f32) {
@@ -433,7 +447,8 @@ fn gathered(p: [f32; 14], st: Stage) -> [f32; 14] {
 fn fill_for(ink: u32, depth: u64, holds: bool, odd: bool, form: Form) -> ui.Color {
     if ink == CORE { return rgb(CORE) }
     let dark = rgb(0x0b0b0eu32)
-    let base = rgb(ink)
+    // What can be cleaned up is a dark vessel. The liquid in it brings the color.
+    let base = rgb(if ink == ORANGE { VESSEL } else { ink })
     let sink: f32 = if form is .Blocks {
         if holds { if depth == 1 { 0.70 } else { 0.50 } } else { 0.0 }
     } else if depth <= 1 { 0.0 } else if depth == 2 { 0.20 } else if depth == 3 { 0.38 } else { 0.54 }
@@ -497,6 +512,9 @@ pub fn Stage.show(mut st: Stage, wants: Vec<Want>, change: Change) {
             st.items[i].show = w.show
             st.items[i].holds = w.holds
             st.items[i].odd = w.odd
+            st.items[i].tint = w.tint
+            if (st.items[i].level.to - w.level).abs() > 0.004 { st.items[i].stir = large(st.items[i].stir, 0.6) }
+            st.items[i].level.to = w.level
             if st.items[i].name != w.name { st.items[i].name = w.name.clone() }
             for k in 0..RED {
                 // A bubble that is already floating stays where it floated to.
@@ -514,7 +532,9 @@ pub fn Stage.show(mut st: Stage, wants: Vec<Want>, change: Change) {
                 else { folded(w.p) }
             let it = Item {
                 key: w.key, node: w.node, depth: w.depth, name: w.name.clone(), size: w.size, ink: w.ink
-                show: w.show, holds: w.holds, odd: w.odd
+                show: w.show, holds: w.holds, odd: w.odd, tint: w.tint, stir: if w.level > 0.0 { 1.0 } else { 0.0 }
+                // A new picture fills up. Zooming finds the liquid already there.
+                level: Glide { x: if unrelated || change is .Same { 0.0 } else { w.level }, v: 0.0, to: w.level }
                 p: [Glide { x: 0.0, v: 0.0, to: 0.0 }; 14]
                 wait: if unrelated { small(fresh.to_f32() * 0.007, 0.4) } else if w.depth > 1 { 0.0 } else { small(fresh.to_f32() * 0.004, 0.12) }
             }
@@ -581,6 +601,7 @@ pub fn Stage.set_form(mut st: Stage, form: Form) {
     st.busy = true
     st.calm = 0.0
     st.held = .None
+    for i in 0..st.items.len() { st.items[i].stir = 1.0 }
     st.aim()
     st.find_hover()
 }
@@ -647,7 +668,11 @@ pub fn Stage.set_hover(mut st: Stage, key: Option<u64>) {
             if key == .Some(it.key) { to = 1.0 }
             else if it.depth > d && it.p[A0].to >= a - 0.0001 && it.p[A0].to + it.p[DA].to <= b + 0.0001 { to = 0.55 }
         }
-        if st.items[i].hot.to != to { st.items[i].hot.to = to; st.busy = true }
+        if st.items[i].hot.to != to {
+            st.items[i].hot.to = to
+            if to > 0.0 { st.items[i].stir = large(st.items[i].stir, to * 0.7) }
+            st.busy = true
+        }
     }
 }
 
@@ -694,12 +719,15 @@ pub fn Stage.step(mut st: Stage, dt: f32, turning: bool) {
     let fade_out = beat(dt, 0.34)
     let quick = beat(dt, 0.24)
     let morph = beat(dt, 0.80)
+    let pour = beat(dt, 1.25)
     let going = turning
     st.clock += dt
     for i in 0..3 { if st.mix[i].step(morph) { going = true } }
     if st.focus.step(quick) { going = true }
     if st.total.step(beat(dt, if st.gentle { 0.35 } else { 0.7 })) { going = true }
     if (st.total.x - st.total.to).abs() < st.total.to.abs() * 0.0005 + 1.0 { st.total = Glide.at(st.total.to) }
+    if st.clean.step(move_) { going = true }
+    if st.spill(dt) { going = true }
     if st.tip_x.step(quick) { going = true }
     if st.tip_y.step(quick) { going = true }
     let floating = st.form is .Bubbles
@@ -719,6 +747,8 @@ pub fn Stage.step(mut st: Stage, dt: f32, turning: bool) {
         let fade = if st.items[i].alpha.to > 0.5 { fade_in } else { fade_out }
         if st.items[i].alpha.step(fade) { going = true }
         if st.items[i].hot.step(quick) { going = true }
+        if st.items[i].level.step(pour) { going = true }
+        if st.items[i].slosh(dt) { going = true }
     }
     st.items.retain { (it: Item) -> bool => it.live || it.alpha.x > 0.004 }
     if floating && st.float(dt) { going = true }
@@ -738,7 +768,11 @@ fn Stage.land(mut st: Stage) {
         for k in 0..PARTS { st.items[i].p[k] = Glide.at(st.items[i].p[k].to) }
         st.items[i].alpha = Glide.at(st.items[i].alpha.to)
         st.items[i].hot = Glide.at(st.items[i].hot.to)
+        st.items[i].level = Glide.at(st.items[i].level.to)
+        st.items[i].stir = 0.0
     }
+    st.clean = Glide.at(st.clean.to)
+    st.beads.clear()
     st.items.retain { (it: Item) -> bool => it.live }
     if st.held.is_some() { let _ = st.float(0.016) } else { st.busy = false }
 }
@@ -796,6 +830,11 @@ fn Stage.float(mut st: Stage, dt: f32) -> bool {
         let vx = within((st.items[i].p[CX].x - was_x[a]) / dt, -2600.0, 2600.0)
         let vy = within((st.items[i].p[CY].x - was_y[a]) / dt, -2600.0, 2600.0)
         fastest = large(fastest, large(vx.abs(), vy.abs()))
+        // The liquid stays behind when its bubble is pushed, and runs up the side when it stops.
+        let jolt = vx - st.items[i].p[CX].v
+        st.items[i].swing -= within(jolt * 0.010, -2.5, 2.5)
+        let shake = (jolt.abs() + (vy - st.items[i].p[CY].v).abs()) * 0.0006
+        if shake > 0.004 { st.items[i].stir = small(st.items[i].stir + shake, 1.0) }
         st.items[i].p[CX] = Glide { x: st.items[i].p[CX].x, v: vx, to: st.items[i].p[CX].x }
         st.items[i].p[CY] = Glide { x: st.items[i].p[CY].x, v: vy, to: st.items[i].p[CY].x }
     }
@@ -805,4 +844,54 @@ fn Stage.float(mut st: Stage, dt: f32) -> bool {
         return false
     }
     true
+}
+
+/// Lets the liquid in one item swing back to level and calm down. Returns whether it still moves.
+fn Item.slosh(mut it: Item, dt: f32) -> bool {
+    if it.level.x < 0.004 { it.stir = 0.0; it.tilt = 0.0; it.swing = 0.0; return false }
+    // A lightly damped pendulum.
+    it.swing += (it.tilt * -62.0 - it.swing * 2.6) * dt
+    it.tilt = within(it.tilt + it.swing * dt, -0.55, 0.55)
+    it.stir *= std.f32.exp(-1.15 * dt)
+    if it.stir < 0.03 && it.tilt.abs() < 0.004 && it.swing.abs() < 0.03 { it.stir = 0.0; it.tilt = 0.0; it.swing = 0.0; return false }
+    true
+}
+
+/// A number from 0 to 1 that looks random but is the same every time.
+fn chance(seed: u64, n: u64) -> f32 {
+    let h = mix_key(mix_key(seed, n), n * 131)
+    ((h >> 17) % 4096).to_f32() / 4096.0
+}
+
+/// Throws `n` drops up from a point.
+pub fn Stage.splash(mut st: Stage, x: f32, y: f32, reach: f32, n: u64) {
+    if st.still { return }
+    for i in 0..n {
+        if st.beads.len() >= 160 { return }
+        let seed = mix_key(st.beads.len() * 7919 + i, (x * 16.0).abs().to_u64())
+        let a = chance(seed, 1)
+        let b = chance(seed, 2)
+        let c = chance(seed, 3)
+        st.beads.push(Bead { x: x + (a - 0.5) * reach, y: y + (chance(seed, 4) - 0.5) * reach * 0.8, vx: (a - 0.5) * 420.0 + (c - 0.5) * 120.0, vy: -140.0 - b * 420.0, r: 1.6 + c * c * 5.0, life: 0.7 + c * 0.7 })
+    }
+    st.busy = true
+}
+
+fn Stage.spill(mut st: Stage, dt: f32) -> bool {
+    if st.beads.len() == 0 { return false }
+    for i in 0..st.beads.len() {
+        st.beads[i].vy += 1150.0 * dt
+        st.beads[i].x += st.beads[i].vx * dt
+        st.beads[i].y += st.beads[i].vy * dt
+        st.beads[i].life -= dt
+    }
+    st.beads.retain { (b: Bead) -> bool => b.life > 0.0 }
+    true
+}
+
+/// Turns the cleaning up look on or off.
+pub fn Stage.set_clean(mut st: Stage, on: bool) {
+    st.clean.to = if on { 1.0 } else { 0.0 }
+    for i in 0..st.items.len() { st.items[i].stir = 1.0 }
+    st.busy = true
 }

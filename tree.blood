@@ -28,11 +28,23 @@ pub struct Node {
     count: u64 = 0
     /// The folder exists but macOS wouldn't let us read it.
     denied: bool = false
+    /// Bytes in here that can be cleaned up. At most `size`.
+    junk: u64 = 0
+    /// Not `Keep` for a folder that can be cleaned up as a whole.
+    sort: Sort = .Keep
+    /// This, or a folder around it, can be cleaned up.
+    tint: bool = false
+    /// Which project files are in here.
+    marks: u32 = 0
+    /// The ground this folder stands on, not the ground inside it.
+    ground: Ground = Ground {}
     kids: Vec<u32> = []
 }
 
 pub struct Tree {
     nodes: Vec<Node> = []
+    /// Every folder that can be cleaned up, in the order they were found.
+    finds: Vec<u32> = []
 }
 
 pub fn Tree.with_root(name: str, kind: Kind) -> Tree {
@@ -46,7 +58,7 @@ pub fn Tree.len(t: Tree) -> u32 { t.nodes.len().to_u32() }
 /// Adds a node without changing any totals.
 pub fn Tree.add(mut t: Tree, parent: u32, name: str, kind: Kind) -> u32 {
     let id = t.nodes.len().to_u32()
-    t.nodes.push(Node { name: name.clone(), parent, kind })
+    t.nodes.push(Node { name: name.clone(), parent, kind, tint: t.nodes[parent.to_u64()].tint })
     t.nodes[parent.to_u64()].kids.push(id)
     id
 }
@@ -54,12 +66,47 @@ pub fn Tree.add(mut t: Tree, parent: u32, name: str, kind: Kind) -> u32 {
 /// Adds `size` and `count` to a node and everything above it.
 pub fn Tree.grow(mut t: Tree, id: u32, size: u64, count: u64) {
     let at = id
+    let junk = if t.nodes[id.to_u64()].tint { size } else { 0 }
     while at != NO_NODE {
         let i = at.to_u64()
         t.nodes[i].size += size
+        t.nodes[i].junk += junk
         t.nodes[i].count += count
         at = t.nodes[i].parent
     }
+}
+
+/// Takes a node that is gone from the disk out of every total.
+pub fn Tree.cut(mut t: Tree, id: u32) {
+    let (size, count, junk) = (t.nodes[id.to_u64()].size, t.nodes[id.to_u64()].count, t.nodes[id.to_u64()].junk)
+    let at = id
+    while at != NO_NODE {
+        let i = at.to_u64()
+        t.nodes[i].size -= size
+        t.nodes[i].count -= count
+        t.nodes[i].junk -= junk
+        at = t.nodes[i].parent
+    }
+}
+
+/// Decides what a folder is once its files are known. Its parent was listed before it.
+pub fn Tree.settle_folder(mut t: Tree, id: u32, marks: u32) {
+    let i = id.to_u64()
+    t.nodes[i].marks = marks
+    if id == 0u32 { t.nodes[0].ground = ground_at(split_path(t.nodes[0].name).1); return }
+    let up = t.nodes[i].parent
+    let u = up.to_u64()
+    let (parent, above) = if up == 0u32 { let (a, rest) = split_path(t.nodes[0].name); (a, split_path(rest).0) }
+        else if t.nodes[u].parent == 0u32 { (t.nodes[u].name.clone(), split_path(t.nodes[0].name).0) }
+        else { (t.nodes[u].name.clone(), t.nodes[t.nodes[u].parent.to_u64()].name.clone()) }
+    let ground = t.nodes[u].ground.inside(parent, above, t.nodes[u].marks)
+    t.nodes[i].ground = ground
+    if t.nodes[i].tint { return }
+    let sort = classify(t.nodes[i].name, parent, above, marks, t.nodes[u].marks, ground)
+    if sort == .Keep { return }
+    t.nodes[i].sort = sort
+    t.nodes[i].tint = true
+    t.finds.push(id)
 }
 
 /// A node's children, largest first, leaving out empty ones.
@@ -122,15 +169,4 @@ pub fn commas(n: u64) -> str {
         out.push(raw[i..i + 1])
     }
     out
-}
-
-/// A folder whose contents can usually be downloaded or built again.
-pub fn is_rebuildable(name: str) -> bool {
-    let known: [str; 20] = [
-        "node_modules", "Caches", "caches", ".cache", "DerivedData", "target", ".gradle", ".npm",
-        ".pnpm-store", ".yarn", ".next", ".turbo", "__pycache__", ".venv", "Pods", ".build",
-        "system-images", "CoreSimulator", ".Trash", "_cacache",
-    ]
-    for k in known { if name == k { return true } }
-    false
 }

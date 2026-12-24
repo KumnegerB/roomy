@@ -99,6 +99,186 @@ fn steps_for(st: Stage, it: Item) -> u64 {
     within(n + 3.0, 6.0, 110.0).to_u64()
 }
 
+/// Where the surface of the liquid is, `u` of the way along an edge that is `long` points.
+fn wave(st: Stage, it: Item, u: f32, long: f32, room: f32) -> f32 {
+    let phase = (it.key % 628).to_f32() * 0.01
+    let x = u * long
+    let high = small(1.0 + room * 0.035, 6.5) * it.stir
+    let ripple = std.f32.sin(x * 0.045 + st.clock * 3.4 + phase) * 0.55 + std.f32.sin(x * 0.082 - st.clock * 4.6 + phase * 2.0) * 0.3 + std.f32.sin(x * 0.021 + st.clock * 2.1) * 0.35
+    ripple * high + (u - 0.5) * it.tilt * long
+}
+
+/// How high to fill a circle of radius 1 so that `share` of its area is covered, from 0 to 2.
+fn fill_height(share: f32) -> f32 {
+    if share <= 0.0 { return 0.0 }
+    if share >= 1.0 { return 2.0 }
+    let lo: f32 = 0.0
+    let hi: f32 = 2.0
+    for _i in 0..14 {
+        let h = (lo + hi) * 0.5
+        let d = 1.0 - h
+        let area = (std.f32.atan2(std.f32.sqrt(large(1.0 - d * d, 0.0)), d) - d * std.f32.sqrt(large(1.0 - d * d, 0.0))) / PI
+        if area < share { lo = h } else { hi = h }
+    }
+    (lo + hi) * 0.5
+}
+
+/// Something completely full still shows a surface, so it reads as a vessel and not as a flat color.
+const BRIM: f32 = 0.93
+
+const CREST: u32 = 0xffd9a8u32
+const MOLTEN: u32 = 0xf07a24u32
+const BODY: u32 = 0xc9541au32
+const DEEP: u32 = 0x74260du32
+
+/// One slice of liquid: a bright line on the surface, then hot, then deep.
+fn pour(mut out: Vec<ui.engine.TriInst>, s0: Pt, b0: Pt, s1: Pt, b1: Pt, inks: [ui.Color; 4], alpha: f32) {
+    let l0 = std.f32.sqrt((b0.x - s0.x) * (b0.x - s0.x) + (b0.y - s0.y) * (b0.y - s0.y))
+    let l1 = std.f32.sqrt((b1.x - s1.x) * (b1.x - s1.x) + (b1.y - s1.y) * (b1.y - s1.y))
+    if l0 < 0.05 && l1 < 0.05 { return }
+    // How deep each band reaches, in points and at most as a share of the depth.
+    let ends: [f32; 4] = [1.8, 9.0, 46.0, 100000.0]
+    let caps: [f32; 4] = [0.10, 0.28, 0.62, 1.0]
+    let seams = SHARP_AB | SHARP_BC | SHARP_CA
+    let p0 = s0
+    let p1 = s1
+    let tops: [ui.Color; 4] = [inks[0], inks[1], inks[2], ui.Color.mix_srgb(inks[2], inks[3], 0.45)]
+    let lows: [ui.Color; 4] = [inks[1], inks[2], ui.Color.mix_srgb(inks[2], inks[3], 0.45), inks[3]]
+    for k in 0..4 {
+        let q0 = if k == 3 { b0 } else { between(s0, b0, small(ends[k] / large(l0, 0.01), caps[k])) }
+        let q1 = if k == 3 { b1 } else { between(s1, b1, small(ends[k] / large(l1, 0.01), caps[k])) }
+        tri(mut out, p0, p1, q1, tops[k], tops[k], lows[k], alpha, if k == 0 { SHARP_BC | SHARP_CA } else { seams })
+        tri(mut out, p0, q1, q0, tops[k], lows[k], lows[k], alpha, if k == 3 { SHARP_AB | SHARP_CA } else { seams })
+        p0 = q0
+        p1 = q1
+    }
+}
+
+/// How far an item is turned down because something else is under the pointer. It darkens and
+/// doesn't fade, or the light behind it would shine through.
+fn Stage.dim_of(st: Stage, it: Item) -> f32 {
+    if it.depth == 0 { 0.0 } else { within(st.focus.x, 0.0, 1.0) * 0.42 * (1.0 - within(it.hot.x * 1.6, 0.0, 1.0)) }
+}
+
+fn liquid_inks(it: Item, sink: f32, dim: f32) -> [ui.Color; 4] {
+    let black = rgb(0x0b0b0eu32)
+    let white = rgb(0xffffffu32)
+    let up = it.hot.x * 0.12 + (if it.picked { 0.10 } else { 0.0 })
+    let out: [ui.Color; 4] = [rgb(CREST), rgb(MOLTEN), rgb(BODY), rgb(DEEP)]
+    for i in 0..4 { out[i] = ui.Color.over_srgb(ui.Color.over_srgb(ui.Color.over_srgb(out[i], black, sink), white, up), rgb(BACK), dim) }
+    out
+}
+
+/// The liquid in one item, filled to the share of it that can be cleaned up. It rests on the bottom
+/// of a block or bubble, and is flung against the inner edge of a ring.
+fn liquid(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
+    let share = small(it.level.x, BRIM)
+    if share < 0.004 || it.depth == 0 { return }
+    let m0 = st.mix[0].x
+    let m1 = st.mix[1].x
+    let m2 = st.mix[2].x
+    // A block that shows its contents leaves the liquid to them.
+    let seen = alpha * (if it.holds { 1.0 - m1 } else { 1.0 })
+    if seen < 0.01 { return }
+    let n = steps_for(st, it)
+    let hot = it.hot.x
+    let held = st.pressed == .Some(it.key)
+    let turned = std.f32.cos(it.p[A0].to + it.p[DA].to * 0.5) < 0.0 && it.p[DA].to < 5.5
+    let sink = (if it.depth <= 1 { 0.0 } else if it.depth == 2 { 0.12 } else if it.depth == 3 { 0.24 } else { 0.36 }) * within(m0, 0.0, 1.0)
+    let inks = liquid_inks(it, sink, st.dim_of(it))
+    // A full block leaves room at the top for its name.
+    let neck: f32 = if it.depth <= 1 { 42.0 } else { 23.0 }
+    let tall = it.p[BH].x - 3.0
+    let block_h = if it.level.to < 0.97 { it.level.x * tall } else { it.level.x * (tall - (if tall > neck * 2.4 { neck } else { small(tall * 0.07, 3.0) })) }
+    let r0 = it.p[R0].x
+    let r1 = it.p[R1].x
+    let ring_at = (std.f32.sqrt(large(r0 * r0 + share * (r1 * r1 - r0 * r0), 0.0)) - r0) / large(r1 - r0, 0.1)
+    let bubble_h = if m2 > 0.001 { fill_height(share) * it.p[CR].x } else { 0.0 }
+    let ps = Pt { x: 0.0, y: 0.0 }
+    let pb = ps
+    for j in 0..n + 1 {
+        let s = Pt { x: 0.0, y: 0.0 }
+        let b = Pt { x: 0.0, y: 0.0 }
+        let back = if turned { n - j } else { j }
+        if m0 > 0.001 {
+            let (a, c) = edge_ring(it, hot * 7.0 * (if held { 0.35 } else { 1.0 }), st.mid_x(), st.mid_y(), j, n)
+            let f = within(ring_at + wave(st, it, j.to_f32() / n.to_f32(), it.p[DA].x * r1, r1 - r0) / large(r1 - r0, 1.0), 0.0, 1.0)
+            let q = between(c, a, f)
+            s.x += q.x * m0; s.y += q.y * m0; b.x += c.x * m0; b.y += c.y * m0
+        }
+        if m1 > 0.001 {
+            let (a, c) = edge_block(it, if held { -1.5 } else { hot }, back, n)
+            let floor_y = it.p[BY].x + it.p[BH].x - 1.5
+            let y = floor_y - block_h + wave(st, it, (a.x - it.p[BX].x) / large(it.p[BW].x, 1.0), it.p[BW].x, it.p[BH].x)
+            s.x += a.x * m1; s.y += within(y, a.y, c.y) * m1; b.x += c.x * m1; b.y += c.y * m1
+        }
+        if m2 > 0.001 {
+            let r = it.p[CR].x
+            let (a, c) = edge_bubble(it, hot * small(r * 0.05, 5.0) * (if held { 0.35 } else { 1.0 }), back, n)
+            let y = it.p[CY].x + r - bubble_h + wave(st, it, (a.x - it.p[CX].x + r) / large(r * 2.0, 1.0), r * 2.0, r * 2.0)
+            s.x += a.x * m2; s.y += within(y, a.y, large(a.y, c.y)) * m2; b.x += c.x * m2; b.y += c.y * m2
+        }
+        if j > 0 { pour(mut out, ps, pb, s, b, inks, seen) }
+        ps = s
+        pb = b
+    }
+    if it.stir < 0.04 || share < 0.12 { return }
+    // Little bubbles rise while it is moving.
+    let (x, y, w, h) = if m2 > 0.95 { (it.p[CX].x - it.p[CR].x * 0.6, it.p[CY].x + it.p[CR].x * 0.75, it.p[CR].x * 1.2, large(bubble_h - it.p[CR].x * 0.4, 0.0)) }
+        else if m1 > 0.95 { (it.p[BX].x + 8.0, it.p[BY].x + it.p[BH].x - 6.0, it.p[BW].x - 16.0, share * it.p[BH].x - 14.0) }
+        else { return }
+    if w < 40.0 || h < 40.0 { return }
+    let n2 = within(w / 34.0, 2.0, 12.0).to_u64()
+    for k in 0..n2 {
+        let z = mix_key(it.key, k + 77)
+        let u = (z % 997).to_f32() / 997.0
+        let speed = 0.16 + (z / 997 % 100).to_f32() * 0.0022
+        let t = st.clock * speed + (z / 99_700 % 100).to_f32() * 0.01
+        t -= std.f32.floor(t)
+        let shy = within(small(t * 8.0, (1.0 - t) * 5.0), 0.0, 1.0) * within(it.stir * 2.0, 0.0, 1.0)
+        glow(mut out, x + u * w + std.f32.sin(st.clock * 2.0 + u * 9.0) * 3.0, y - t * h, 2.2 + u * 3.0, rgb(CREST), shy * 0.55 * seen)
+    }
+}
+
+/// The disc in the middle of the rings is a flask for the whole picture.
+fn flask(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
+    let share = small(it.level.x, BRIM)
+    if share < 0.004 || alpha < 0.01 { return }
+    let r = st.core() - 7.0
+    let top = st.mid_y() + r - fill_height(share) * r
+    let inks = liquid_inks(it, 0.10, 0.0)
+    let n: u64 = 56
+    let ps = Pt { x: 0.0, y: 0.0 }
+    let pb = ps
+    for j in 0..n + 1 {
+        let (sn, cs) = std.f32.sin_cos(j.to_f32() / n.to_f32() * PI)
+        let x = st.mid_x() - cs * r
+        let y = top + wave(st, it, (1.0 - cs) * 0.5, r * 2.0, r * 2.0)
+        let b = Pt { x, y: st.mid_y() + sn * r }
+        let s = Pt { x, y: within(y, st.mid_y() - sn * r, b.y) }
+        if j > 0 { pour(mut out, ps, pb, s, b, inks, alpha) }
+        ps = s
+        pb = b
+    }
+}
+
+/// Drops in the air.
+fn beads(st: Stage, mut out: Vec<ui.engine.TriInst>) {
+    for b in st.beads {
+        let fade = within(b.life * 4.0, 0.0, 1.0)
+        glow(mut out, b.x, b.y, b.r * 3.2, rgb(BODY), fade * 0.35)
+        let n: u64 = 10
+        for j in 0..n {
+            let (s0, c0) = std.f32.sin_cos(j.to_f32() / n.to_f32() * TAU)
+            let (s1, c1) = std.f32.sin_cos((j + 1).to_f32() / n.to_f32() * TAU)
+            // The side facing the light is hotter.
+            let hot = rgb(CREST)
+            let low = rgb(MOLTEN)
+            tri(mut out, Pt { x: b.x, y: b.y }, Pt { x: b.x + s0 * b.r, y: b.y - c0 * b.r }, Pt { x: b.x + s1 * b.r, y: b.y - c1 * b.r }, hot, if c0 > 0.0 { hot } else { low }, if c1 > 0.0 { hot } else { low }, fade, SHARP_AB | SHARP_CA)
+        }
+    }
+}
+
 fn ribbon(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
     let n = steps_for(st, it)
     let mx = st.mid_x()
@@ -110,12 +290,16 @@ fn ribbon(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
     let held = st.pressed == .Some(it.key)
     let squeeze: f32 = if held { 0.35 } else { 1.0 }
     let fill = ui.Color { r: it.p[RED].x, g: it.p[GREEN].x, b: it.p[BLUE_].x, a: 1.0 }
+    // While cleaning up, whatever stays is only a quiet outline of itself.
+    if !it.tint && it.depth > 0 { fill = ui.Color.over_srgb(fill, rgb(0x1a1c24u32), st.clean.x * 0.82 * (1.0 - hot * 0.5)) }
+    let dim = st.dim_of(it)
+    fill = ui.Color.over_srgb(fill, rgb(BACK), dim)
     let white = rgb(0xffffffu32)
     let black = rgb(0x000000u32)
     let core = it.depth == 0
     let lit = ui.Color.over_srgb(fill, white, (if core { 0.0 } else { 0.05 }) + hot * 0.13)
     let low = ui.Color.over_srgb(ui.Color.over_srgb(fill, black, if core { 0.0 } else { 0.20 }), white, hot * 0.07)
-    let rim = white.with_alpha(if core { 0.07 } else { 0.20 + hot * 0.35 })
+    let rim = white.with_alpha(if core { 0.07 } else if it.picked { 0.95 } else { 0.20 * (1.0 - dim) + hot * 0.35 })
     let rim_end = white.with_alpha(0.0)
 
     // A slice in the lower half of the circle has its outer edge at the bottom and runs right to left.
@@ -184,11 +368,15 @@ fn ribbon(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
         ra = r
         rb = q
     }
-    // Bubbles catch the light near the top, which makes them look round.
-    let shine = within(m2 * 6.0 - 5.0, 0.0, 1.0) * alpha
+}
+
+/// Bubbles catch the light near the top, which makes them look round.
+fn shine(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
+    let much = within(st.mix[2].x * 6.0 - 5.0, 0.0, 1.0) * alpha
+    let fill = ui.Color { r: it.p[RED].x, g: it.p[GREEN].x, b: it.p[BLUE_].x, a: 1.0 }
     let r = it.p[CR].x
-    if shine > 0.02 && r > 12.0 {
-        glow(mut out, it.p[CX].x, it.p[CY].x - r * 0.36, r * 0.63, ui.Color.over_srgb(fill, white, 0.45), shine * (0.42 + hot * 0.2))
+    if much > 0.02 && r > 12.0 {
+        glow(mut out, it.p[CX].x, it.p[CY].x - r * 0.36, r * 0.63, ui.Color.over_srgb(fill, rgb(0xffffffu32), 0.45), much * (if it.level.x > 0.3 { 0.24 } else { 0.42 }) * (1.0 - st.clean.x * (if it.tint { 0.0 } else { 0.6 })) * (1.0 + it.hot.x * 0.5) * (1.0 - st.dim_of(it)))
     }
 }
 
@@ -228,8 +416,16 @@ fn mesh(s: State) -> Vec<ui.engine.TriInst> {
             if it.depth > 0 && it.hot.x > 0.01 {
                 let (x, y) = middle(st, it)
                 let r = if st.form is .Bubbles { it.p[CR].x * 1.7 + 30.0 } else { reach * 0.75 }
-                glow(mut out, x, y, r, rgb(it.ink), it.hot.x * 0.55)
+                glow(mut out, x, y, r, rgb(it.ink), it.hot.x * (0.55 - st.clean.x * 0.2))
             }
+        }
+    }
+    // While cleaning up, light spills out from behind everything that can go.
+    if st.clean.x > 0.01 {
+        for it in st.items {
+            if !it.tint || it.depth == 0 || it.alpha.x < 0.1 || st.halo_of(it) < 8.0 { continue }
+            let (x, y) = middle(st, it)
+            glow(mut out, x, y, st.halo_of(it), rgb(MOLTEN), st.clean.x * it.alpha.x * (if it.picked { 0.55 } else { 0.30 }) * (1.0 - st.mix[1].x * 0.45) * (1.0 - st.dim_of(it)))
         }
     }
     for hot in 0..2 {
@@ -237,12 +433,24 @@ fn mesh(s: State) -> Vec<ui.engine.TriInst> {
             // The hovered shape is lifted over its neighbors.
             let top = it.hot.x > 0.6 && st.hover == .Some(it.key) && !(st.form is .Blocks)
             if top != (hot == 1) { continue }
-            let alpha = within(it.alpha.x, 0.0, 1.0) * (if it.depth == 0 { 1.0 } else { 1.0 - st.focus.x * 0.40 * (1.0 - within(it.hot.x * 1.6, 0.0, 1.0)) })
-            if alpha > 0.004 { ribbon(st, it, alpha, mut out) }
+            let alpha = within(it.alpha.x, 0.0, 1.0)
+            if alpha <= 0.004 { continue }
+            ribbon(st, it, alpha, mut out)
+            if it.depth == 0 { flask(st, it, alpha * within(st.mix[0].x * 4.0 - 3.0, 0.0, 1.0), mut out) } else { liquid(st, it, alpha, mut out) }
+            shine(st, it, alpha, mut out)
         }
     }
     if s.scanning && s.tab is .Disk { comet(st, st.mix[0].x, mut out) }
+    beads(st, mut out)
     out
+}
+
+/// How far light from behind an item reaches. Parts of something bigger leave it to that.
+fn Stage.halo_of(st: Stage, it: Item) -> f32 {
+    if it.depth > 2 { return 0.0 }
+    let ring = small(it.p[DA].x * it.p[R1].x, (it.p[R1].x - it.p[R0].x) * 2.0) * 0.8 + 16.0
+    let block = small(it.p[BW].x, it.p[BH].x) * 0.75 + 22.0
+    ring * st.mix[0].x + block * st.mix[1].x + (it.p[CR].x * 1.35 + 10.0) * st.mix[2].x
 }
 
 /// The middle of an item as drawn right now.
@@ -337,6 +545,7 @@ fn draw_labels(s: State, mut v: ui.View<Msg>) {
                 w = small(w, if big { 150.0 } else { 110.0 })
                 let font = ui.Font.aligned(if big { 12.5 } else { 11.0 }, if big { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
                 let name = fit(it.name, w, font, mut v)
+                if name.len() == 0 { continue }
                 let two = big && h > 44.0
                 let x = st.mid_x() + sn * r - w * 0.5 - 6.0
                 let y = st.mid_y() - cs * r - (if two { 16.0 } else { 8.0 })
