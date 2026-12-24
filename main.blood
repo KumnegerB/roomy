@@ -1,0 +1,295 @@
+/// Roomy: see what is using your disk and your memory.
+///
+/// `roomy` opens the window. `roomy FOLDER` scans that folder right away.
+/// `roomy --script (start | memory | FOLDER) [STEP...]` runs off screen and takes each step in turn:
+/// `click:X,Y`, `hover:X,Y`, `down:X,Y`, `up:X,Y`, `esc`, `wait:MS`, `rest` (until nothing moves),
+/// `pointer` (show where the pointer is), or
+/// `FILE.png` to save a picture.
+namespace roomy
+
+const TITLE: str = "Roomy"
+
+fn spec() -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1180.0, 760.0), min: .Some(ui.app.Size.new(860.0, 560.0))
+            toolbar: .Unified { sidebar_w: 0.0 }
+        }
+        capacity: 2048
+    }
+}
+
+/// Puts the current view on the stage.
+fn sync(mut s: State, change: Change) {
+    s.stage.area = stage_area(s.width, s.height, s.starting())
+    let area = s.stage.area
+    let space = s.space()
+    if s.starting() {
+        s.stage.set_form(.Bubbles)
+        s.stage.show(plan(s.places, 0u32, false, space, area), change)
+    } else if s.tab is .Disk {
+        s.stage.set_form(s.disk_form)
+        s.stage.show(plan(s.disk, s.disk_at, is_tinted(s.disk, s.disk_at), space, area), change)
+    } else {
+        s.stage.set_form(s.mem_form)
+        if s.mem.nodes.len() > 0 { s.stage.show(plan(s.mem, s.mem_at, false, 0, area), change) }
+    }
+}
+
+fn begin_scan(mut s: State, path: str, jobs: std.sync.Channel<Job>) {
+    s.root = path.clone()
+    s.scan += 1
+    s.scanning = true
+    s.disk = Tree.with_root(path, .Dir)
+    s.disk_at = 0u32
+    s.selected = .None
+    let _ = jobs.send(.Scan { path: path.clone(), scan: s.scan })
+}
+
+/// Sends one scripted step to an off-screen window.
+fn play(step: str, w: ui.Window) needs { ui.WindowHost } {
+    if step == "esc" {
+        let _ = w.post_event(ui.engine.EV_KEY, 0u32, 27, 0)
+        return
+    }
+    let at = step.find(":") catch { _ => return }
+    let xy = step[at + 1..step.len()].clone().split(",")
+    if xy.len() != 2 { return }
+    // The window takes positions in sixteenths of a point.
+    let x = (std.num.parse_i64(xy[0]) ?? 0).to_i32() * 16
+    let y = (std.num.parse_i64(xy[1]) ?? 0).to_i32() * 16
+    let click = step.starts_with("click:")
+    if !step.starts_with("up:") { let _ = w.post_event(ui.engine.EV_MOVE, 0u32, x, y) }
+    if click || step.starts_with("down:") { let _ = w.post_event(ui.engine.EV_DOWN, 0u32, x, y) }
+    if click || step.starts_with("up:") { let _ = w.post_event(ui.engine.EV_UP, 0u32, x, y) }
+}
+
+/// Takes whatever the background workers have finished.
+fn collect(mut s: State, found: std.sync.Channel<Batch>, readings: std.sync.Channel<MemSample>) {
+    let grew = false
+    let ended = false
+    let started = std.perf.now_ns()
+    while found.try_recv() is .Ok(b) {
+        if b.scan == s.scan {
+            apply(mut s.disk, b)
+            grew = true
+            if b.done { s.scanning = false; ended = true }
+        }
+        // Leave time to draw. The rest waits for the next turn.
+        if std.perf.now_ns() - started > 5_000_000 { break }
+    }
+    if grew && s.tab is .Disk && !s.starting() {
+        // A growing picture is laid out again a few times a second, and springs fill in between.
+        s.since += 1
+        if ended || s.since >= 4 { s.since = 0; sync(mut s, .Same) }
+    }
+    while readings.try_recv() is .Ok(m) {
+        s.asked = false
+        // Every reading is a new tree, so find the open app again by name.
+        let open: Option<str> = if s.mem_at == 0u32 { .None } else { .Some(s.mem.nodes[s.mem_at.to_u64()].name.clone()) }
+        let first = s.mem.nodes.len() == 0
+        let was = s.mem_at
+        let MemSample { tree, totals } = move m
+        s.mem = move tree
+        s.totals = totals
+        s.mem_at = match open { .Some(name) => s.mem.child_named(0u32, name) ?? 0u32, .None => 0u32 }
+        if s.tab is .Memory { s.selected = .None; sync(mut s, if first { .Swap } else if was != 0u32 && s.mem_at == 0u32 { .Zoom } else { .Same }) }
+    }
+}
+
+fn measure(mut s: State, asks: std.sync.Channel<bool>) {
+    if s.asked { return }
+    s.asked = true
+    let _ = asks.send(true)
+}
+
+fn go_up(mut s: State) {
+    s.selected = .None
+    if s.starting() { return }
+    match s.tab {
+        .Disk => {
+            if s.disk_at == 0u32 { return }
+            s.disk_at = s.disk.nodes[s.disk_at.to_u64()].parent
+        }
+        .Memory => {
+            if s.mem_at == 0u32 { return }
+            s.mem_at = 0u32
+        }
+    }
+    sync(mut s, .Zoom)
+}
+
+/// Opens a folder or app, or marks something that has nothing inside.
+fn open(mut s: State, id: u32) {
+    s.selected = .None
+    let opens = if s.tab is .Disk { can_open(s.disk, id) } else { can_open(s.mem, id) }
+    if id != 0u32 && !opens { s.selected = .Some(id); return }
+    if id == s.current() { return }
+    if s.tab is .Disk { s.disk_at = id } else { s.mem_at = id }
+    sync(mut s, .Zoom)
+}
+
+/// Something on the stage was clicked.
+fn choose(mut s: State, key: u64, jobs: std.sync.Channel<Job>) {
+    let .Some(i) = s.stage.item(key) else { return }
+    let node = s.stage.items[i].node
+    let depth = s.stage.items[i].depth
+    if s.starting() {
+        if node < 1u32 || node > 3u32 { return }
+        begin_scan(mut s, place_path(s.home, (node - 1u32).to_u64()), jobs)
+        // The bubble itself turns into the middle of the scan.
+        s.stage.rename(key, mix_key(s.space(), 0))
+        sync(mut s, .Zoom)
+        return
+    }
+    if depth == 0 { go_up(mut s); return }
+    if node == NO_NODE { return }
+    open(mut s, node)
+}
+
+fn reveal(s: State) needs { std.sys.Process } {
+    if s.disk.nodes.len() == 0 { return }
+    let id = s.selected ?? s.disk_at
+    // "Small files" is a group, not a real file, so show its folder.
+    if s.disk.nodes[id.to_u64()].kind is .Small { id = s.disk.nodes[id.to_u64()].parent }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-R", s.disk.path(id)]
+    let _ = try { std.sys.Process.run(cmd)?.stdout } catch { _ => "" }
+}
+
+fn update(mut s: State, msg: Msg, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>) needs { std.sys.Process } {
+    match msg {
+        .Show(tab) => {
+            if tab == s.tab { return }
+            s.tab = tab
+            s.selected = .None
+            if tab is .Memory { measure(mut s, asks) }
+            sync(mut s, .Swap)
+        }
+        .Shape(form) => {
+            if s.starting() { return }
+            if s.tab is .Disk { s.disk_form = form } else { s.mem_form = form }
+            s.stage.set_form(form)
+        }
+        .Open(id) => open(mut s, id)
+        .Point { what, x, y } => { if s.stage.touch(what, x, y) is .Some(key) { choose(mut s, key, jobs) } }
+        .Over(key) => { s.stage.px = -1.0; s.stage.set_hover(.Some(key)) }
+        .Off => s.stage.set_hover(.None)
+        .Up => go_up(mut s)
+        .Rescan => { begin_scan(mut s, s.root.clone(), jobs); sync(mut s, .Swap) }
+        .Places => { s.root = ""; s.scan += 1; s.scanning = false; s.selected = .None; sync(mut s, .Swap) }
+        .Reveal => reveal(s)
+        .Poll => collect(mut s, found, readings)
+        .Measure => measure(mut s, asks)
+    }
+}
+
+fn run_window(mut s: State, shot: bool, steps: Vec<str>, jobs: std.sync.Channel<Job>, found: std.sync.Channel<Batch>, asks: std.sync.Channel<bool>, readings: std.sync.Channel<MemSample>) -> u8 needs { ui.WindowHost, std.sys.Process } {
+    let r = if shot { ui.app.Runner.open_headless<ui.app.Main, Msg>() } else { ui.app.Runner.open<ui.app.Main, Msg>() }
+    defer r.close()
+    let last = std.perf.now_ns()
+    let at: u64 = 0
+    let hold: u64 = 0
+    // A script waits for the first picture unless it starts with `now`.
+    let resting = steps.len() == 0 || steps[0] != "now"
+    let size = ui.Size { w: s.width, h: s.height }
+    sync(mut s, .Swap)
+    while r.next(
+        mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, TITLE, spec())
+            // No timers while nothing is changing, so an idle window costs nothing.
+            if s.scanning { sh.every("scan", std.time.millis(16), .Poll) }
+            if s.tab is .Memory {
+                if s.asked { sh.every("read", std.time.millis(50), .Poll) }
+                sh.every("measure", std.time.millis(3000), .Measure)
+            }
+        },
+        { _id, s, mut v => size = v.vp(); draw(s, mut v) },
+        { mut s, move m, mut _c => update(mut s, m, jobs, found, asks, readings) },
+    ) {
+        if r.has_open_error(ui.app.MAIN) { return 2u8 }
+        if size.w != s.width || size.h != s.height {
+            s.width = size.w
+            s.height = size.h
+            sync(mut s, .Same)
+        }
+        let now = std.perf.now_ns()
+        // A script runs at an even 120 frames a second. A real window follows the clock.
+        let dt = if shot { 1.0 / 120.0 } else { within((now - last).to_f32() / 1_000_000_000.0, 0.001, 0.034) }
+        last = now
+        let turning = s.scanning && s.tab is .Disk
+        if s.stage.busy || turning {
+            s.stage.step(dt, turning)
+            r.invalidate(ui.app.MAIN)
+            // Draw the next frame right away. The display sets the pace.
+            r.wake_now()
+        }
+        if !shot { continue }
+        // Off screen there is nothing else to wake the loop.
+        r.invalidate(ui.app.MAIN)
+        r.wake_now()
+        if hold > 0 { hold -= 1; continue }
+        if resting {
+            let ready = if s.tab is .Disk { !s.scanning } else { s.mem.nodes.len() > 0 }
+            if !ready || s.stage.busy { continue }
+            resting = false
+        }
+        if at >= steps.len() { return 0u8 }
+        let step = steps[at].clone()
+        at += 1
+        if step == "rest" { resting = true }
+        else if step == "pointer" { s.pointer = true }
+        else if step.starts_with("wait:") { hold = (std.num.parse_u64(step[5..step.len()]) ?? 0) * 120 / 1000 }
+        else if step.ends_with(".png") {
+            let saved = false
+            let _ = r.with_window(ui.app.MAIN, { mut w => saved = w.screenshot(step) })
+            if !saved { return 1u8 }
+        }
+        else { let _ = r.with_window(ui.app.MAIN, { mut w => play(step, w) }) }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys, ui.WindowHost } {
+        let args = std.os.args()
+        let s = State { home: std.os.env("HOME") ?? "/Users" }
+        s.places = Tree.with_root("Places", .App)
+        // How big each starting bubble is. Only for looks, since nothing is measured yet.
+        let looks: [u64; 3] = [50, 34, 26]
+        for i in 0..3 {
+            let id = s.places.add(0u32, PLACE_NAMES[i], .App)
+            s.places.grow(id, looks[i], 1)
+        }
+        let steps: Vec<str> = []
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+        let found: std.sync.Channel<Batch> = std.sync.Channel.new(0)
+        let asks: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        let readings: std.sync.Channel<MemSample> = std.sync.Channel.new(0)
+        let shot = args.len() >= 1 && args[0] == "--script"
+        // Blood can't report this setting yet, so ask macOS directly.
+        s.stage.still = !shot && output_of("/usr/bin/defaults", ["read", "com.apple.Accessibility", "ReduceMotionEnabled"]).trim() == "1"
+        let rest: u64 = if shot { 1 } else { 0 }
+        if args.len() > rest {
+            if args[rest] == "memory" { s.tab = .Memory; measure(mut s, asks) }
+            else if args[rest] != "start" { begin_scan(mut s, args[rest], jobs) }
+            for i in rest + 1..args.len() { steps.push(args[i].clone()) }
+        }
+        let code: u8 = 0u8
+        scope {
+            let scanner = fork { scan_worker(jobs, found) }
+            let memory = fork { memory_worker(asks, readings) }
+            code = run_window(mut s, shot, steps, jobs, found, asks, readings)
+            let _ = jobs.send(.Stop)
+            let _ = asks.send(false)
+            let _ = scanner.join()
+            let _ = memory.join()
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move found)
+        std.sync.Channel.release(move readings)
+        code
+    }
+}

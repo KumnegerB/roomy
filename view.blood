@@ -1,0 +1,419 @@
+/// The window: the stage fills it, and the controls float over it on frosted glass.
+/// Nothing here reads the disk or starts a process.
+namespace roomy
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Disk, Memory }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Show(Tab)
+    Shape(Form)
+    /// Something in the side panel or the path was clicked.
+    Open(u32)
+    Up
+    /// The pointer over the stage.
+    Point { what: Touch, x: f32, y: f32 }
+    /// The pointer over a row in the side panel.
+    Over(u64)
+    Off
+    Rescan
+    Places
+    Reveal
+    /// Pick up what the workers have finished.
+    Poll
+    /// Ask for a fresh memory reading.
+    Measure
+}
+
+pub struct State {
+    tab: Tab = .Disk
+    home: str = ""
+    stage: Stage = Stage {}
+    disk_form: Form = .Rings
+    mem_form: Form = .Bubbles
+    disk: Tree = Tree {}
+    disk_at: u32 = 0
+    /// Empty until a place is picked.
+    root: str = ""
+    scan: u64 = 0
+    scanning: bool = false
+    /// The start screen's three places, as a tree so the stage can show them.
+    places: Tree = Tree {}
+    mem: Tree = Tree {}
+    mem_at: u32 = 0
+    totals: MemTotals = MemTotals {}
+    /// A memory reading is on its way.
+    asked: bool = false
+    /// Batches added since the picture was last laid out.
+    since: u64 = 0
+    /// Draws a dot where the pointer is, for recordings.
+    pointer: bool = false
+    selected: Option<u32> = .None
+    width: f32 = 1180.0
+    height: f32 = 760.0
+}
+
+/// The places offered on the start screen.
+pub const PLACE_NAMES: [str; 3] = ["Home folder", "Everything", "Applications"]
+const PLACE_NOTES: [str; 3] = ["your own files", "the whole disk", "installed apps"]
+
+pub fn place_path(home: str, i: u64) -> str {
+    if i == 0 { home.clone() } else if i == 1 { "/System/Volumes/Data" } else { "/Applications" }
+}
+
+pub fn State.starting(s: State) -> bool { s.tab is .Disk && s.root.len() == 0 }
+
+/// Disk sizes count in thousands like Finder, memory in 1024s like Activity Monitor.
+pub fn State.step(s: State) -> u64 { if s.tab is .Disk { 1000 } else { 1024 } }
+
+pub fn State.current(s: State) -> u32 { if s.tab is .Disk { s.disk_at } else { s.mem_at } }
+
+/// The second line under a name.
+fn State.note(s: State, it: Item) -> str {
+    if s.starting() && it.node >= 1u32 && it.node <= 3u32 { return PLACE_NOTES[(it.node - 1u32).to_u64()] }
+    human(it.size, s.step())
+}
+
+// Fills are dark enough for white labels, and stay apart for color-blind viewers.
+const BLUE: u32 = 0x2a6fc9u32
+const ORANGE: u32 = 0xc2521au32
+const TEAL: u32 = 0x008675u32
+const GRAY: u32 = 0x47474fu32
+/// The disc in the middle of the rings.
+const CORE: u32 = 0x15171du32
+const BACK: u32 = 0x0b0c10u32
+
+const LIST_W: f32 = 272.0
+const EDGE: f32 = 14.0
+const HEAD_H: f32 = 52.0
+
+/// The part of the window the picture is laid out in, clear of the controls.
+pub fn stage_area(w: f32, h: f32, starting: bool) -> Rect {
+    if starting { return Rect { x: 70.0, y: 142.0, w: w - 140.0, h: h - 142.0 - 64.0 } }
+    let right = LIST_W + EDGE * 2.0 + 6.0
+    Rect { x: 24.0, y: HEAD_H + 12.0, w: w - 24.0 - right, h: h - HEAD_H - 72.0 }
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// Meaning sets the color, never rank: blue for things you put there, orange for things that can be
+/// rebuilt, teal for macOS.
+fn fill_of(t: Tree, id: u32, inherited: bool) -> u32 {
+    let n = t.nodes[id.to_u64()]
+    match n.kind {
+        .Dir => if inherited || is_rebuildable(n.name) { ORANGE } else { BLUE }
+        .File => if inherited { ORANGE } else { BLUE }
+        .Small => if inherited { ORANGE } else { GRAY }
+        .App => BLUE
+        .System => TEAL
+        .Proc => if t.nodes[n.parent.to_u64()].kind is .System { TEAL } else { BLUE }
+    }
+}
+
+fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0%" }
+    let tenths = (part.to_f64() * 1000.0 / whole.to_f64() + 0.5).to_u64()
+    if tenths == 0 { "<0.1%" } else if tenths >= 100 { "${(tenths + 5) / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+}
+
+fn can_open(t: Tree, id: u32) -> bool { t.nodes[id.to_u64()].kids.len() > 0 }
+
+/// Whether anything from the root down to `id` can be rebuilt, which makes its contents so too.
+pub fn is_tinted(t: Tree, id: u32) -> bool {
+    for up in t.trail(id) { if t.nodes[up.to_u64()].kind is .Dir && is_rebuildable(t.nodes[up.to_u64()].name) { return true } }
+    false
+}
+
+fn nice_root(s: State, path: str) -> str {
+    for i in 0..PLACE_NAMES.len() { if path == place_path(s.home, i) { return PLACE_NAMES[i] } }
+    last_part(path)
+}
+
+/// Shortens `text` to about `max` bytes without splitting a character.
+fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let cut = text.floor_char_boundary(max)
+    "${text[0..cut]}…"
+}
+
+/// Keeps the end of a long path, which says more than the start.
+fn tail_clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let cut = text.floor_char_boundary(text.len() - max)
+    "…${text[cut..text.len()]}"
+}
+
+/// A full-size layer that pushes its one child to a place and lets the pointer through.
+fn layer(x: f32, y: f32) -> ui.Box {
+    ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }
+}
+
+/// Frosted glass that blurs whatever moves underneath it.
+fn glass(radius: f32) -> ui.Style {
+    ui.Style {
+        overlay: true, blocks_input: false, frost: 0.95, glass: .Pill
+        glass_rim: .Some(ui.GlassRim { width: 1.0, glow_spread: 10.0, glow: 0.05, sheen: 0.45, corner: 0.35, wash: 0.02 })
+        bg: .Some(ui.Color.from_rgb(0x1a1c22u32, 0.55)), border_w: 0.5, border: .Some(ui.Color.from_rgb(0xffffffu32, 0.12))
+        radius, shadow_blur: 22.0, shadow_dy: 8.0, shadow_alpha: 0.38
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Up)
+    v.key(.Backspace, ui.Mods {}, .Up)
+    v.key(.Char { ch: 49u32 }, ui.Mods {}, .Shape(.Rings))
+    v.key(.Char { ch: 50u32 }, ui.Mods {}, .Shape(.Blocks))
+    v.key(.Char { ch: 51u32 }, ui.Mods {}, .Shape(.Bubbles))
+    let page = v.style(ui.Style { bg: .Some(rgb(BACK)) })
+    v.stack("page", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.tris(mesh(s))
+        }
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { button, clicks: _ } => if button is .Left { .Send(.Point { what: .Down, x: e.x, y: e.y }) } else { .Pass }
+                .Move => .Send(.Point { what: .Move, x: e.x, y: e.y })
+                .Up { button: _ } => .Send(.Point { what: .Up, x: e.x, y: e.y })
+                .Leave | .Cancel => .Send(.Point { what: .Leave, x: 0.0, y: 0.0 })
+                _ => .Pass
+            }
+        })
+        // Words get their own layer, or the shapes would cover them.
+        v.stack("words", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_labels(s, mut v) }
+        draw_header(s, mut v)
+        if s.starting() {
+            draw_welcome(s, mut v)
+        } else {
+            draw_panel(s, mut v)
+            draw_path(s, mut v)
+            draw_tip(s, mut v)
+        }
+        if s.pointer && s.stage.px >= 0.0 {
+            v.stack("pointer-at", layer(s.stage.px - 8.0, s.stage.py - 8.0)) { mut v =>
+                v.rect("pointer", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { overlay: true, blocks_input: false, radius: 8.0, bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.55)), border_w: 2.0, border: .Some(rgb(0xffffffu32)) }) })
+            }
+        }
+    }
+}
+
+fn draw_header(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+    let tab: u64 = if s.tab is .Disk { 0 } else { 1 }
+    // Room on the left for the window's own buttons.
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 88.0, top: 0.0, right: EDGE, bottom: 0.0 } }) { mut v =>
+        v.row("tabs-glass", ui.Box { w: .Hug, h: .Hug, style: v.style(glass(11.0)), pad: ui.Insets.all(2.0) }) { mut v =>
+            ui.kit.segments(mut v, "tabs", ["Disk", "Memory"], tab, 170.0, .Dark, { i => .Show(if i == 0 { .Disk } else { .Memory }) })
+        }
+        if !s.starting() {
+            v.row("forms-glass", ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { fade_enter: true, ..glass(11.0) }), pad: ui.Insets.all(2.0) }) { mut v =>
+                ui.kit.segments(mut v, "forms", ["Rings", "Blocks", "Bubbles"], s.stage.form.index(), 220.0, .Dark, { i => .Shape(if i == 0 { .Rings } else if i == 1 { .Blocks } else { .Bubbles }) })
+            }
+        }
+        v.space()
+        if s.tab is .Disk && !s.starting() {
+            v.text("status", if s.scanning { "Scanning…" } else { "${commas(it_count(s))} files" }, muted)
+            ui.kit.icon_button(mut v, "reveal", "Show in Finder", "folder", .Md, .Ghost, .Dark, .Reveal)
+            ui.kit.icon_button(mut v, "again", "Scan again", "arrow.clockwise", .Md, .Ghost, .Dark, .Rescan)
+            ui.kit.icon_button(mut v, "places", "Choose another place", "square.grid.2x2", .Md, .Ghost, .Dark, .Places)
+        }
+    }
+}
+
+fn draw_welcome(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let title = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD), color: .Some(t.text), fade_enter: true })
+    let muted = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(13.0, ui.FACE_REGULAR), fade_enter: true })
+    v.col("welcome", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: HEAD_H + 20.0, right: 0.0, bottom: 22.0 } }) { mut v =>
+        v.text("title", "What's using your space?", title)
+        v.text("sub", "Pick a bubble. You can throw them around too.", muted)
+        v.space()
+        v.text("note", "Roomy only reads names and sizes. macOS may ask before it can look in some folders.", muted)
+    }
+}
+
+/// The side panel: how much in total, then every item as a row, so small things can be read too.
+fn draw_panel(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let disk = s.tab is .Disk
+    let nodes = if disk { s.disk.nodes.len() } else { s.mem.nodes.len() }
+    if nodes == 0 { return }
+    let title = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let big = v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let small_text = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let kids = if disk { s.disk.ranked(s.disk_at).len() } else { s.mem.ranked(s.mem_at).len() }
+    let rows: f32 = if kids == 0 { 34.0 } else if kids > 80 { 3074.0 } else { kids.to_f32() * 38.0 }
+    // The panel is as tall as what it lists, up to the height of the window.
+    let tall = v.spring("panel-h", small((if disk { 92.0 } else { 144.0 }) + rows, s.height - HEAD_H - 4.0 - EDGE), ui.motion.REFLOW)
+    v.stack("panel-at", layer(s.width - LIST_W - EDGE, HEAD_H + 4.0)) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(LIST_W), h: .Fixed(tall), style: v.style(ui.Style { fade_enter: true, clip_children: true, ..glass(18.0) }), pad: ui.Insets { left: 8.0, top: 14.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+            v.col("sum", ui.Box { gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+                let name = if disk { if s.disk_at == 0u32 { nice_root(s, s.disk.nodes[0].name) } else { s.disk.nodes[s.disk_at.to_u64()].name.clone() } }
+                    else { s.mem.nodes[s.mem_at.to_u64()].name.clone() }
+                one_line(mut v, "name", name, LIST_W - 40.0, ui.Font.sized(12.5, ui.FACE_MEDIUM), title)
+                v.text("total", human(s.stage.total.x.to_u64(), s.step()), big)
+                if !disk {
+                    draw_gauge(s, mut v)
+                    v.text("used", "${human(s.totals.used, 1024)} of ${human(s.totals.total, 1024)} in use", small_text)
+                    v.text("cached", "${human(s.totals.cached, 1024)} more is cache, freed when needed", small_text)
+                }
+            }
+            if disk { draw_rows(s, s.disk, s.disk_at, mut v) } else { draw_rows(s, s.mem, s.mem_at, mut v) }
+        }
+    }
+}
+
+/// All of the Mac's memory as one bar: in use, cache, free.
+fn draw_gauge(s: State, mut v: ui.View<Msg>) {
+    if s.totals.total == 0 { return }
+    let w = LIST_W - 36.0
+    let all = s.totals.total.to_f64()
+    let used = v.spring("used", w * (s.totals.used.to_f64() / all).to_f32(), ui.motion.SETTLE)
+    let cached = v.spring("cached", w * (s.totals.cached.to_f64() / all).to_f32(), ui.motion.SETTLE)
+    let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.08)), radius: 4.0, clip_children: true })
+    v.row("gauge", ui.Box { w: .Fixed(w), h: .Fixed(8.0), gap: 2.0, style: track }) { mut v =>
+        v.rect("used", ui.Box { w: .Fixed(large(used, 1.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(0x4a8fe8u32)) }) })
+        v.rect("cached", ui.Box { w: .Fixed(large(cached, 1.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.26)) }) })
+    }
+}
+
+/// The key the stage knows a node by.
+pub fn State.key_for(s: State, tree: Tree, id: u32) -> u64 { key_of(tree, id, if s.tab is .Disk { s.space() } else { 0 }) }
+
+/// Each scan gets its own set of keys.
+pub fn State.space(s: State) -> u64 { if s.root.len() == 0 { 1 } else { s.scan + 1000 } }
+
+fn draw_rows(s: State, tree: Tree, at: u32, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let ranked = tree.ranked(at)
+    let inherited = s.tab is .Disk && is_tinted(tree, at)
+    let whole = tree.nodes[at.to_u64()].size.to_f64()
+    let name_font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if ranked.len() == 0 {
+            let why = if tree.nodes[at.to_u64()].denied { "macOS didn't allow Roomy to look in here" } else if s.scanning { "Scanning…" } else { "Nothing to show here" }
+            v.text("none", why, v.style(ui.Style { color: .Some(t.subtle), pad: ui.Insets.xy(10.0, 8.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+        }
+        let shown: u64 = if ranked.len() > 80 { 80 } else { ranked.len() }
+        for i in 0..shown {
+            let id = ranked[i]
+            let n = tree.nodes[id.to_u64()]
+            let key = s.key_for(tree, id)
+            let lit = s.stage.hover == .Some(key) || s.selected == .Some(id)
+            let row = v.style(ui.Style {
+                radius: 9.0, pad: ui.Insets.xy(10.0, 6.0), animate: true, fade_enter: true
+                bg: .Some(ui.Color.from_rgb(0xffffffu32, if lit { 0.09 } else { 0.0 })), pressed_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.14))
+            })
+            // Rows are known by what they show, so they slide to their new place when the order changes.
+            v.col("r${key}", ui.Box { h: .Fixed(38.0), gap: 6.0, style: row }) { mut v =>
+                v.on_click(.Open(id))
+                v.row("line", ui.Box { h: .Fixed(16.0), gap: 8.0, align: .Center }) { mut v =>
+                    one_line(mut v, "name", n.name, LIST_W - 116.0, name_font, v.style(ui.Style { font: name_font, color: .Some(t.text) }))
+                    v.space()
+                    v.text("size", human(n.size, s.step()), v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(t.muted) }))
+                }
+                let bar = v.spring("bar", (LIST_W - 36.0) * (n.size.to_f64() / whole).to_f32(), ui.motion.REFLOW)
+                let ink = ui.Color.over_srgb(rgb(fill_of(tree, id, inherited)), rgb(0xffffffu32), 0.14)
+                v.rect("bar", ui.Box { w: .Fixed(large(bar, 2.0)), h: .Fixed(3.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(ink) }) })
+            }
+            v.on_input({ move e =>
+                match e.kind {
+                    .Move => if s.stage.hover == .Some(key) { .Pass } else { .Send(.Over(key)) }
+                    .Leave => .Send(.Off)
+                    _ => .Pass
+                }
+            })
+        }
+        if shown < ranked.len() {
+            v.text("more", "and ${commas(ranked.len() - shown)} smaller", v.style(ui.Style { color: .Some(t.subtle), pad: ui.Insets.xy(10.0, 8.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+        }
+    }
+}
+
+/// Where you are, along the bottom, with what the colors mean.
+fn draw_path(s: State, mut v: ui.View<Msg>) {
+    let disk = s.tab is .Disk
+    let nodes = if disk { s.disk.nodes.len() } else { s.mem.nodes.len() }
+    if nodes == 0 { return }
+    v.stack("path-at", layer(24.0, s.height - 34.0 - EDGE)) { mut v =>
+        v.row("path-row", ui.Box { w: .Fixed(s.width - LIST_W - EDGE * 2.0 - 40.0), h: .Fixed(34.0), gap: 14.0, align: .Center }) { mut v =>
+            v.row("path", ui.Box { w: .Hug, h: .Fixed(34.0), gap: 0.0, align: .Center, style: v.style(glass(17.0)), pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                if disk { draw_steps(s, s.disk, s.disk_at, mut v) } else { draw_steps(s, s.mem, s.mem_at, mut v) }
+            }
+            v.space()
+            if disk {
+                legend(mut v, "Files", BLUE)
+                legend(mut v, "Can usually be rebuilt", ORANGE)
+            } else {
+                legend(mut v, "Apps", BLUE)
+                legend(mut v, "macOS", TEAL)
+            }
+        }
+    }
+}
+
+fn draw_steps(s: State, tree: Tree, at: u32, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let trail = tree.trail(at)
+    // Deep folders keep the last few steps, which are the useful ones.
+    let from: u64 = if trail.len() > 4 { trail.len() - 4 } else { 0 }
+    let arrow = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font.sized(12.0, ui.FACE_REGULAR), fade_enter: true })
+    if from > 0 { v.text("cut", "  …", arrow) }
+    for i in from..trail.len() {
+        let id = trail[i]
+        let name = clip(if id == 0u32 && s.tab is .Disk { nice_root(s, tree.nodes[0].name) } else { tree.nodes[id.to_u64()].name }, 22)
+        if i > 0 { v.text("sep${i}", " › ", arrow) }
+        let st = v.style(ui.Style {
+            color: .Some(if id == at { t.text } else { t.muted }), hover_color: .Some(t.text), hover_bg: .Some(ui.Color.from_rgb(0xffffffu32, 0.08)), bg: .Some(ui.Color.clear())
+            font: ui.Font.sized(12.0, if id == at { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), radius: 11.0, pad: ui.Insets.xy(9.0, 4.0), fade_enter: true
+        })
+        v.button_styled("step${id}", name, st, .Open(id))
+    }
+}
+
+/// A small card that trails the pointer and names what is under it.
+fn draw_tip(s: State, mut v: ui.View<Msg>) {
+    let st = s.stage
+    if st.px < 0.0 || st.held.is_some() { return }
+    let .Some(key) = st.hover else { return }
+    let .Some(i) = st.item(key) else { return }
+    let it = st.items[i]
+    if it.depth == 0 { return }
+    let t = ui.Theme.dark()
+    let disk = s.tab is .Disk
+    let head_font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    let foot_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+    let whole = st.items[st.item(st.root) ?? i].size
+    let line = "${human(it.size, s.step())}  ·  ${percent(it.size, whole)}"
+    let place = if disk && it.node != NO_NODE && it.node.to_u64() < s.disk.nodes.len() { tail_clip(s.disk.path(s.disk.nodes[it.node.to_u64()].parent), 44) } else { "" }
+    let name = clip(it.name, 44)
+    let w = large(v.measure_text(name, head_font), large(v.measure_text(line, foot_font), v.measure_text(place, foot_font))) + 26.0
+    let h: f32 = if place.len() > 0 { 68.0 } else { 50.0 }
+    let x = small(st.tip_x.x + 18.0, s.width - w - 10.0)
+    let y = if st.tip_y.x + 20.0 + h > s.height - 8.0 { st.tip_y.x - h - 12.0 } else { st.tip_y.x + 20.0 }
+    v.stack("tip-at", layer(large(x, 4.0), large(y, 4.0))) { mut v =>
+        let card = v.style(ui.Style { opacity: within(st.focus.x, 0.0, 1.0), ..glass(12.0) })
+        v.col("tip", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 2.0, justify: .Center, style: card, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.text("name", name, v.style(ui.Style { font: head_font, color: .Some(t.text) }))
+            v.text("line", line, v.style(ui.Style { font: foot_font, color: .Some(rgb(0xc8c8d0u32)) }))
+            if place.len() > 0 { v.text("place", place, v.style(ui.Style { font: foot_font, color: .Some(t.muted) })) }
+        }
+    }
+}
+
+/// Text that is cut with an ellipsis to fit `w`, never wrapped.
+fn one_line(mut v: ui.View<Msg>, key: str, text: str, w: f32, font: ui.Font, style: ui.StyleId) {
+    let out = fit(text, w, font, mut v)
+    v.text(key, if out.len() == 0 { "…" } else { out }, style)
+}
+
+fn legend(mut v: ui.View<Msg>, label: str, color: u32) {
+    let t = ui.Theme.dark()
+    let dot = v.style(ui.Style { bg: .Some(rgb(color)), radius: 5.0 })
+    let text = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.5, ui.FACE_REGULAR) })
+    v.row(label, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: dot })
+        v.text("label", label, text)
+    }
+}

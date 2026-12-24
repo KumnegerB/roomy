@@ -1,0 +1,150 @@
+/// Reads folders in the background and streams what it finds to the window.
+namespace roomy
+
+/// Files at least this big get their own block. Smaller ones are added together.
+const BIG_FILE: u64 = 1_000_000
+
+/// How many folders are read in parallel before results go to the window.
+const BATCH: u64 = 512
+
+/// `SF_DATALESS`: contents live only in iCloud. Opening the folder would download it.
+const CLOUD_ONLY: u32 = 0x4000_0000u32
+
+pub struct Found { name: str, size: u64, dir: bool }
+
+/// A file with several names. It takes up space once, so it's only counted once.
+@derive(Copy)
+pub struct Link { ino: u64, size: u64 }
+
+pub struct Listing {
+    items: Vec<Found> = []
+    small: u64 = 0
+    small_count: u64 = 0
+    links: Vec<Link> = []
+    dev: u64 = 0
+    denied: bool = false
+}
+
+/// One folder's listing. `id` is the folder's node in the tree.
+pub struct Filled { id: u32, list: Listing }
+
+pub struct Batch {
+    /// Which scan this belongs to, so results from an abandoned scan are dropped.
+    scan: u64
+    filled: Vec<Filled>
+    done: bool
+}
+
+pub enum Job {
+    Scan { path: str, scan: u64 }
+    Stop
+}
+
+struct Folder { id: u32, path: str, dev: u64 }
+
+/// Lists one folder. Folders on another disk, and folders that are only in iCloud, are left out.
+fn list_folder(f: Folder) -> Listing needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out = Listing { dev: f.dev }
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow(f.path)?
+        defer dir.close_quiet()
+        if out.dev == 0 { out.dev = walk.dir_dev(dir) ?? 0 }
+        let buf = std.bytes.Bytes.new()
+        loop {
+            let n = walk.bulk_read_dir_chunk(dir, .Identity, mut buf, 65536)?
+            if n <= 0 { break }
+            let at: u64 = 0
+            for _i in 0..n.to_u64() {
+                match walk.bulk_decode_rec(buf.view_of(), at, out.dev) {
+                    .Truncated => break
+                    .DotSkip { rec_end } => at = rec_end
+                    .Malformed { rec_end } => at = rec_end
+                    .Entry { rec_end, noff, raw_len, objtype, dev, ino, nlink, st_fl, dsize, .. } => {
+                        at = rec_end
+                        if objtype == 2u32 {
+                            if dev == out.dev && (st_fl & CLOUD_ONLY) == 0u32 {
+                                let name = std.text.from_utf8_slice(buf.view_of()[noff..noff + raw_len]) ?? ""
+                                if name.len() > 0 { out.items.push(Found { name, size: 0, dir: true }) }
+                            }
+                        } else if nlink > 1u32 {
+                            out.links.push(Link { ino, size: dsize })
+                        } else if dsize >= BIG_FILE {
+                            let name = std.text.from_utf8_slice(buf.view_of()[noff..noff + raw_len]) ?? "(unreadable name)"
+                            out.items.push(Found { name, size: dsize, dir: false })
+                        } else {
+                            out.small += dsize
+                            out.small_count += 1
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        // EPERM and EACCES. Anything else, like a folder that is gone, has nothing to show.
+        std.os.Errno { code } => out.denied = code == 1 || code == 13
+    }
+    out
+}
+
+/// Waits for scan requests until told to stop. A new request replaces the one in progress.
+pub fn scan_worker(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>) needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let next: Option<Job> = .None
+    loop {
+        let job = match move next {
+            .Some(j) => j
+            .None => jobs.recv() catch { _ => return }
+        }
+        next = .None
+        match move job {
+            .Stop => return
+            .Scan { path, scan } => next = scan_all(path, scan, jobs, results)
+        }
+    }
+}
+
+/// Scans everything under `path`. Returns early with the next job if one arrives first.
+fn scan_all(path: str, scan: u64, jobs: std.sync.Channel<Job>, results: std.sync.Channel<Batch>) -> Option<Job> needs { std.tasks.Tasks, std.os.Libc, walk.DarwinBulkSys } {
+    let todo: Vec<Folder> = [Folder { id: 0u32, path: path.clone(), dev: 0 }]
+    // `apply` adds nodes in the same order, so both sides agree on every id.
+    let next_id: u32 = 1u32
+    let seen: Set<u64> = Set.new()
+    while todo.len() > 0 {
+        if jobs.try_recv() is .Ok(job) { return .Some(job) }
+        // Taking from the end keeps the waiting list short on deep trees.
+        let batch: Vec<Folder> = []
+        while batch.len() < BATCH && todo.len() > 0 { batch.push(todo.pop() catch { _ => break }) }
+        let lists = std.tasks.par_map_dynamic(batch.view_of(), 8, { f => list_folder(f) })
+        let filled: Vec<Filled> = []
+        let i: u64 = 0
+        for list in move lists {
+            let l = move list
+            for link in l.links {
+                if seen.insert(link.ino) { l.small += link.size; l.small_count += 1 }
+            }
+            for item in l.items {
+                if item.dir { todo.push(Folder { id: next_id, path: std.path.join(batch[i].path, item.name), dev: l.dev }) }
+                next_id += 1u32
+            }
+            if l.small > 0 { next_id += 1u32 }
+            filled.push(Filled { id: batch[i].id, list: move l })
+            i += 1
+        }
+        let _ = results.send(Batch { scan, filled: move filled, done: todo.len() == 0 })
+    }
+    .None
+}
+
+/// Adds one batch of results to the tree.
+pub fn apply(mut t: Tree, b: Batch) {
+    for f in b.filled {
+        if f.list.denied { t.nodes[f.id.to_u64()].denied = true }
+        for item in f.list.items {
+            let id = t.add(f.id, item.name, if item.dir { .Dir } else { .File })
+            if !item.dir { t.grow(id, item.size, 1) }
+        }
+        if f.list.small > 0 {
+            let id = t.add(f.id, if f.list.small_count == 1 { "1 small file" } else { "${commas(f.list.small_count)} small files" }, .Small)
+            t.grow(id, f.list.small, f.list.small_count)
+        }
+    }
+}

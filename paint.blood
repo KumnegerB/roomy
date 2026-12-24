@@ -1,0 +1,372 @@
+/// Turns the stage into triangles. Every shape is one ribbon between two edges: a slice of ring runs
+/// between two arcs, a block between its top and bottom, a bubble between its upper and lower half.
+/// Because all three are the same ribbon, any shape can turn smoothly into any other.
+namespace roomy
+
+@derive(Copy)
+struct Pt { x: f32, y: f32 }
+
+fn between(a: Pt, b: Pt, t: f32) -> Pt { Pt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } }
+
+/// A point `j` of `n` along both edges of an item, in one form.
+fn edge_ring(it: Item, lift: f32, mx: f32, my: f32, j: u64, n: u64) -> (Pt, Pt) {
+    let r0 = it.p[R0].x + (if it.p[R0].x > 1.0 { 1.0 + lift } else { 0.0 })
+    let r1 = large(r0, it.p[R1].x - 1.0 + lift)
+    let da = it.p[DA].x
+    // The gap is the same width at both edges, so it takes more angle further in.
+    let gap_out = if da > 6.27 { 0.0 } else { small(1.1 / large(r1, 1.0), da * 0.3) }
+    let gap_in = if da > 6.27 { 0.0 } else { small(1.1 / large(r0, 1.0), da * 0.3) }
+    let u = j.to_f32() / n.to_f32()
+    let a = it.p[A0].x + gap_out + (da - gap_out * 2.0) * u
+    let b = it.p[A0].x + gap_in + (da - gap_in * 2.0) * u
+    let (sa, ca) = std.f32.sin_cos(a)
+    let (sb, cb) = std.f32.sin_cos(b)
+    (Pt { x: mx + sa * r1, y: my - ca * r1 }, Pt { x: mx + sb * r0, y: my - cb * r0 })
+}
+
+fn edge_block(it: Item, lift: f32, j: u64, n: u64) -> (Pt, Pt) {
+    let x = it.p[BX].x + 1.5 - lift
+    let y = it.p[BY].x + 1.5 - lift
+    let w = large(it.p[BW].x - 3.0 + lift * 2.0, 0.0)
+    let h = large(it.p[BH].x - 3.0 + lift * 2.0, 0.0)
+    let r = small(small(w, h) * 0.5, if it.depth <= 1 { 9.0 } else { 5.0 })
+    // The first and last few points go around the corners.
+    let c: u64 = if n >= 12 { 4 } else { 2 }
+    let along: f32 = 0.0
+    let inset: f32 = 0.0
+    if j <= c {
+        let (s, k) = std.f32.sin_cos(j.to_f32() / c.to_f32() * PI * 0.5)
+        along = r * (1.0 - k)
+        inset = r * (1.0 - s)
+    } else if j >= n - c {
+        let (s, k) = std.f32.sin_cos((n - j).to_f32() / c.to_f32() * PI * 0.5)
+        along = w - r * (1.0 - k)
+        inset = r * (1.0 - s)
+    } else {
+        along = r + (w - r * 2.0) * (j - c).to_f32() / (n - c * 2).to_f32()
+    }
+    (Pt { x: x + along, y: y + inset }, Pt { x: x + along, y: y + h - inset })
+}
+
+fn edge_bubble(it: Item, lift: f32, j: u64, n: u64) -> (Pt, Pt) {
+    let r = large(it.p[CR].x + lift, 0.0)
+    let (s, c) = std.f32.sin_cos(j.to_f32() / n.to_f32() * PI)
+    let x = it.p[CX].x - c * r
+    (Pt { x, y: it.p[CY].x - s * r }, Pt { x, y: it.p[CY].x + s * r })
+}
+
+const SHARP_AB: u32 = ui.engine.TRI_SHARP_AB
+const SHARP_BC: u32 = ui.engine.TRI_SHARP_BC
+const SHARP_CA: u32 = ui.engine.TRI_SHARP_CA
+
+fn tri(mut out: Vec<ui.engine.TriInst>, a: Pt, b: Pt, c: Pt, ia: ui.Color, ib: ui.Color, ic: ui.Color, alpha: f32, flags: u32) {
+    out.push(ui.engine.tri_inst(a.x, a.y, b.x, b.y, c.x, c.y, ia, ib, ic, alpha, ui.engine.NO_CLIP, flags))
+}
+
+/// A soft round light that fades to nothing.
+fn glow(mut out: Vec<ui.engine.TriInst>, x: f32, y: f32, r: f32, ink: ui.Color, alpha: f32) {
+    let mid = Pt { x, y }
+    let n: u64 = if r > 200.0 { 48 } else if r > 60.0 { 30 } else { 16 }
+    let rings: u64 = if r > 60.0 { 6 } else { 2 }
+    let seams = SHARP_AB | SHARP_BC | SHARP_CA
+    for j in 0..n {
+        let (s0, c0) = std.f32.sin_cos(j.to_f32() / n.to_f32() * TAU)
+        let (s1, c1) = std.f32.sin_cos((j + 1).to_f32() / n.to_f32() * TAU)
+        let a = Pt { x: x + s0 * r, y: y - c0 * r }
+        let b = Pt { x: x + s1 * r, y: y - c1 * r }
+        for k in 0..rings {
+            let near = k.to_f32() / rings.to_f32()
+            let far = (k + 1).to_f32() / rings.to_f32()
+            // Flat in the middle and flat at the rim, so no edge shows anywhere.
+            let i0 = ink.with_alpha((1.0 - near * near) * (1.0 - near * near))
+            let i1 = ink.with_alpha((1.0 - far * far) * (1.0 - far * far))
+            let q0 = between(mid, a, far)
+            let q1 = between(mid, b, far)
+            if k == 0 { tri(mut out, mid, q0, q1, i0, i1, i1, alpha, seams); continue }
+            let p0 = between(mid, a, near)
+            let p1 = between(mid, b, near)
+            tri(mut out, p0, q0, q1, i0, i1, i1, alpha, seams)
+            tri(mut out, p0, q1, p1, i0, i1, i0, alpha, seams)
+        }
+    }
+}
+
+/// How many steps an item's edge needs to look round at its current size.
+fn steps_for(st: Stage, it: Item) -> u64 {
+    let ring = it.p[DA].x * it.p[R1].x / 7.0
+    let bubble = PI * it.p[CR].x / 6.0
+    let n = large(ring * st.mix[0].x, large(bubble * st.mix[2].x, st.mix[1].x * (if it.p[BW].x > 40.0 { 12.0 } else { 6.0 })))
+    within(n + 3.0, 6.0, 110.0).to_u64()
+}
+
+fn ribbon(st: Stage, it: Item, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
+    let n = steps_for(st, it)
+    let mx = st.mid_x()
+    let my = st.mid_y()
+    let m0 = st.mix[0].x
+    let m1 = st.mix[1].x
+    let m2 = st.mix[2].x
+    let hot = it.hot.x
+    let held = st.pressed == .Some(it.key)
+    let squeeze: f32 = if held { 0.35 } else { 1.0 }
+    let fill = ui.Color { r: it.p[RED].x, g: it.p[GREEN].x, b: it.p[BLUE_].x, a: 1.0 }
+    let white = rgb(0xffffffu32)
+    let black = rgb(0x000000u32)
+    let core = it.depth == 0
+    let lit = ui.Color.over_srgb(fill, white, (if core { 0.0 } else { 0.05 }) + hot * 0.13)
+    let low = ui.Color.over_srgb(ui.Color.over_srgb(fill, black, if core { 0.0 } else { 0.20 }), white, hot * 0.07)
+    let rim = white.with_alpha(if core { 0.07 } else { 0.20 + hot * 0.35 })
+    let rim_end = white.with_alpha(0.0)
+
+    // A slice in the lower half of the circle has its outer edge at the bottom and runs right to left.
+    // Its block and bubble are traced the same way around, so it turns without folding over itself.
+    let turned = std.f32.cos(it.p[A0].to + it.p[DA].to * 0.5) < 0.0 && it.p[DA].to < 5.5
+    let flat = within(1.0 - m0, 0.0, 1.0)
+    let ink_a = if turned { ui.Color.mix_srgb(lit, low, flat) } else { lit }
+    let ink_b = if turned { ui.Color.mix_srgb(low, lit, flat) } else { low }
+    // The bright line always sits on the edge facing the light: outside in rings, on top elsewhere.
+    let rim_a = rim.scale_alpha(if turned { m0 } else { 1.0 })
+    let rim_b = rim.scale_alpha(if turned { flat } else { 0.0 })
+
+    let pa = Pt { x: 0.0, y: 0.0 }
+    let pb = pa
+    let ra = pa
+    let rb = pa
+    for j in 0..n + 1 {
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        let u: f32 = 0.0
+        let w: f32 = 0.0
+        if m0 > 0.001 {
+            let (a, b) = edge_ring(it, hot * 7.0 * squeeze, mx, my, j, n)
+            x += a.x * m0; y += a.y * m0; u += b.x * m0; w += b.y * m0
+        }
+        if m1 > 0.001 {
+            let (c, d) = edge_block(it, if held { -1.5 } else { hot * 1.0 }, if turned { n - j } else { j }, n)
+            let a = if turned { d } else { c }
+            let b = if turned { c } else { d }
+            x += a.x * m1; y += a.y * m1; u += b.x * m1; w += b.y * m1
+        }
+        if m2 > 0.001 {
+            let (c, d) = edge_bubble(it, hot * small(it.p[CR].x * 0.05, 5.0) * squeeze, if turned { n - j } else { j }, n)
+            let a = if turned { d } else { c }
+            let b = if turned { c } else { d }
+            x += a.x * m2; y += a.y * m2; u += b.x * m2; w += b.y * m2
+        }
+        let a = Pt { x, y }
+        let b = Pt { x: u, y: w }
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let len = std.f32.sqrt(dx * dx + dy * dy)
+        let inset = if len > 0.1 { small(1.6 / len, 0.5) } else { 0.0 }
+        let r = between(a, b, inset)
+        let q = between(b, a, inset)
+        if j > 0 {
+            // Only the outline gets smoothed. The seams inside a shape must not show.
+            let first = j == 1
+            let last = j == n
+            tri(mut out, pa, a, b, ink_a, ink_a, ink_b, alpha, (if last { 0u32 } else { SHARP_BC }) | SHARP_CA)
+            // At the center of a disc the inner edge is a single point.
+            if (b.x - pb.x).abs() + (b.y - pb.y).abs() > 0.01 {
+                tri(mut out, pa, b, pb, ink_a, ink_b, ink_b, alpha, SHARP_AB | (if first { 0u32 } else { SHARP_CA }))
+            }
+            if rim_a.a > 0.01 {
+                tri(mut out, pa, a, r, rim_a, rim_a, rim_end, alpha, SHARP_BC | SHARP_CA)
+                tri(mut out, pa, r, ra, rim_a, rim_end, rim_end, alpha, SHARP_AB | SHARP_BC | SHARP_CA)
+            }
+            if rim_b.a > 0.01 {
+                tri(mut out, pb, b, q, rim_b, rim_b, rim_end, alpha, SHARP_BC | SHARP_CA)
+                tri(mut out, pb, q, rb, rim_b, rim_end, rim_end, alpha, SHARP_AB | SHARP_BC | SHARP_CA)
+            }
+        }
+        pa = a
+        pb = b
+        ra = r
+        rb = q
+    }
+    // Bubbles catch the light near the top, which makes them look round.
+    let shine = within(m2 * 6.0 - 5.0, 0.0, 1.0) * alpha
+    let r = it.p[CR].x
+    if shine > 0.02 && r > 12.0 {
+        glow(mut out, it.p[CX].x, it.p[CY].x - r * 0.36, r * 0.63, ui.Color.over_srgb(fill, white, 0.45), shine * (0.42 + hot * 0.2))
+    }
+}
+
+/// A comet running around the rings while a scan is going.
+fn comet(st: Stage, alpha: f32, mut out: Vec<ui.engine.TriInst>) {
+    let r = st.core() - 5.0
+    let head = st.clock * 4.2
+    let n: u64 = 40
+    let ink = rgb(0x8ab8ffu32)
+    for j in 0..n {
+        let t0 = j.to_f32() / n.to_f32()
+        let t1 = (j + 1).to_f32() / n.to_f32()
+        let (s0, c0) = std.f32.sin_cos(head - 3.4 * (1.0 - t0))
+        let (s1, c1) = std.f32.sin_cos(head - 3.4 * (1.0 - t1))
+        let q = Pt { x: st.mid_x(), y: st.mid_y() }
+        let a = Pt { x: q.x + s0 * r, y: q.y - c0 * r }
+        let b = Pt { x: q.x + s1 * r, y: q.y - c1 * r }
+        let c = Pt { x: q.x + s1 * (r - 3.0), y: q.y - c1 * (r - 3.0) }
+        let d = Pt { x: q.x + s0 * (r - 3.0), y: q.y - c0 * (r - 3.0) }
+        let i0 = ink.with_alpha(t0 * t0)
+        let i1 = ink.with_alpha(t1 * t1)
+        tri(mut out, a, b, c, i0, i1, i1, alpha, SHARP_BC | SHARP_CA)
+        tri(mut out, a, c, d, i0, i1, i0, alpha, SHARP_AB | SHARP_CA)
+    }
+}
+
+/// Everything on the stage, back to front.
+fn mesh(s: State) -> Vec<ui.engine.TriInst> {
+    let st = s.stage
+    let out: Vec<ui.engine.TriInst> = []
+    let reach = st.reach()
+    // Light behind the picture takes the color of whatever is under the pointer.
+    glow(mut out, st.mid_x(), st.mid_y(), reach * 1.75, rgb(0x2a4a86u32), 0.20)
+    if st.hover is .Some(k) {
+        if st.item(k) is .Some(i) {
+            let it = st.items[i]
+            if it.depth > 0 && it.hot.x > 0.01 {
+                let (x, y) = middle(st, it)
+                let r = if st.form is .Bubbles { it.p[CR].x * 1.7 + 30.0 } else { reach * 0.75 }
+                glow(mut out, x, y, r, rgb(it.ink), it.hot.x * 0.55)
+            }
+        }
+    }
+    for hot in 0..2 {
+        for it in st.items {
+            // The hovered shape is lifted over its neighbors.
+            let top = it.hot.x > 0.6 && st.hover == .Some(it.key) && !(st.form is .Blocks)
+            if top != (hot == 1) { continue }
+            let alpha = within(it.alpha.x, 0.0, 1.0) * (if it.depth == 0 { 1.0 } else { 1.0 - st.focus.x * 0.40 * (1.0 - within(it.hot.x * 1.6, 0.0, 1.0)) })
+            if alpha > 0.004 { ribbon(st, it, alpha, mut out) }
+        }
+    }
+    if s.scanning && s.tab is .Disk { comet(st, st.mix[0].x, mut out) }
+    out
+}
+
+/// The middle of an item as drawn right now.
+fn middle(st: Stage, it: Item) -> (f32, f32) {
+    let r = (it.p[R0].x + it.p[R1].x) * 0.5
+    let (s, c) = std.f32.sin_cos(it.p[A0].x + it.p[DA].x * 0.5)
+    let core = it.depth == 0
+    let rx = st.mid_x() + (if core { 0.0 } else { s * r })
+    let ry = st.mid_y() - (if core { 0.0 } else { c * r })
+    (rx * st.mix[0].x + (it.p[BX].x + it.p[BW].x * 0.5) * st.mix[1].x + it.p[CX].x * st.mix[2].x,
+     ry * st.mix[0].x + (it.p[BY].x + it.p[BH].x * 0.5) * st.mix[1].x + it.p[CY].x * st.mix[2].x)
+}
+
+/// Shortens `text` until it fits `w`. Empty when hardly anything would be left.
+fn fit(text: str, w: f32, font: ui.Font, mut v: ui.View<Msg>) -> str {
+    let full = v.measure_text(text, font)
+    if full <= w { return text.clone() }
+    let keep = (text.len().to_f32() * w / full).to_u64()
+    while keep >= 5 {
+        let out = clip(text, keep)
+        if v.measure_text(out, font) <= w { return out }
+        keep -= 1
+    }
+    ""
+}
+
+fn words(text: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, ink: ui.Color, mut v: ui.View<Msg>) {
+    if text.len() == 0 || ink.a < 0.01 { return }
+    // Whole points for layout, the rest as a shift, which keeps moving text smooth.
+    let ix = std.f32.floor(x)
+    let iy = std.f32.floor(y)
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(ix, iy, w, h), color: ink, font, shift_x: x - ix, shift_y: y - iy })
+}
+
+/// Names and sizes, only where they fit once the shape has arrived.
+fn draw_labels(s: State, mut v: ui.View<Msg>) {
+    let st = s.stage
+    let white = rgb(0xffffffu32)
+    let step = s.step()
+    let f = st.form.index()
+    // Words wait until the shapes have nearly arrived.
+    let here = within(st.mix[f].x * 12.0 - 11.0, 0.0, 1.0)
+    if here <= 0.0 { return }
+    for it in st.items {
+        if !it.live || !it.show[f] || it.depth == 0 { continue }
+        let quiet = 1.0 - st.focus.x * 0.5 * (1.0 - within(it.hot.x * 1.6, 0.0, 1.0))
+        let alpha = here * within(it.alpha.x * 2.0 - 1.0, 0.0, 1.0) * quiet
+        if alpha < 0.02 { continue }
+        match st.form {
+            .Blocks => {
+                let w = small(it.p[BW].to, it.p[BW].x) - 20.0
+                let h = small(it.p[BH].to, it.p[BH].x)
+                let big = it.depth == 1
+                let font = ui.Font.sized(if big { 12.5 } else { 11.0 }, if big { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                if w < 26.0 || h < (if big { 28.0 } else { 20.0 }) { continue }
+                let name = fit(it.name, w, font, mut v)
+                let x = it.p[BX].x + (if big { 11.0 } else { 8.0 })
+                let y = it.p[BY].x + (if big { 7.0 } else { 4.0 })
+                words(name, x, y, w + 8.0, 16.0, font, white.with_alpha(alpha), mut v)
+                if big && h > 46.0 {
+                    let small_font = ui.Font.sized(11.5, ui.FACE_REGULAR)
+                    let amount = human(it.size, step)
+                    if v.measure_text(amount, small_font) <= w { words(amount, x, y + 16.0, w + 8.0, 15.0, small_font, white.with_alpha(alpha * 0.86), mut v) }
+                }
+            }
+            .Bubbles => {
+                let r = small(it.p[CR].to, it.p[CR].x)
+                if r < 23.0 { continue }
+                // Whole sizes only: every new size has to be drawn and cached letter by letter.
+                let size = std.f32.floor(within(it.p[CR].to * 0.20, 11.0, 21.0))
+                let font = ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center)
+                let name = fit(it.name, r * 1.66, font, mut v)
+                let two = r > 30.0
+                let y = it.p[CY].x - (if two { size * 1.15 } else { size * 0.65 })
+                words(name, it.p[CX].x - r, y, r * 2.0, size * 1.35, font, white.with_alpha(alpha), mut v)
+                if two {
+                    let small_font = ui.Font.aligned(std.f32.floor(size * 0.82 + 0.5), ui.FACE_REGULAR, .Center)
+                    words(s.note(it), it.p[CX].x - r, y + size * 1.3, r * 2.0, size * 1.2, small_font, white.with_alpha(alpha * 0.86), mut v)
+                }
+            }
+            .Rings => {
+                if it.depth > 3 { continue }
+                let thick = it.p[R1].to - it.p[R0].to
+                let r = (it.p[R1].x + it.p[R0].x) * 0.5 + it.hot.x * 7.0
+                let long = r * it.p[DA].x
+                let (sn, cs) = std.f32.sin_cos(it.p[A0].x + it.p[DA].x * 0.5)
+                // The widest level line, and the height, that stay inside the slice.
+                let w = small(thick / large(sn.abs(), 0.05), long / large(cs.abs(), 0.05)) - 9.0
+                let h = small(thick / large(cs.abs(), 0.05), long / large(sn.abs(), 0.05))
+                let big = it.depth == 1
+                if w < 34.0 || h < 19.0 { continue }
+                w = small(w, if big { 150.0 } else { 110.0 })
+                let font = ui.Font.aligned(if big { 12.5 } else { 11.0 }, if big { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+                let name = fit(it.name, w, font, mut v)
+                let two = big && h > 44.0
+                let x = st.mid_x() + sn * r - w * 0.5 - 6.0
+                let y = st.mid_y() - cs * r - (if two { 16.0 } else { 8.0 })
+                words(name, x, y, w + 12.0, 17.0, font, white.with_alpha(alpha), mut v)
+                if two { words(human(it.size, step), x, y + 16.0, w + 12.0, 16.0, ui.Font.aligned(11.5, ui.FACE_REGULAR, .Center), white.with_alpha(alpha * 0.86), mut v) }
+            }
+        }
+    }
+    draw_core(s, mut v)
+}
+
+/// The name and size in the middle of the rings.
+fn draw_core(s: State, mut v: ui.View<Msg>) {
+    let st = s.stage
+    let show = within(st.mix[0].x * 5.0 - 4.0, 0.0, 1.0)
+    if show <= 0.0 || !(st.form is .Rings) { return }
+    let i = st.item(st.root) ?? 0
+    if i >= st.items.len() { return }
+    let it = st.items[i]
+    let r = st.core()
+    let x = st.mid_x() - r
+    let y = st.mid_y()
+    let white = rgb(0xf4f4f5u32)
+    let size = within(r * 0.36, 16.0, 38.0)
+    let name_font = ui.Font.aligned(12.5, ui.FACE_MEDIUM, .Center)
+    let name = fit(if s.tab is .Disk { nice_root(s, it.name) } else { it.name.clone() }, r * 1.6, name_font, mut v)
+    words(name, x, y - size * 0.62 - 17.0, r * 2.0, 17.0, name_font, white.with_alpha(show * 0.72), mut v)
+    words(human(st.total.x.to_u64(), s.step()), x, y - size * 0.62, r * 2.0, size * 1.3, ui.Font.aligned(size, ui.FACE_SEMIBOLD, .Center), white.with_alpha(show), mut v)
+    let foot = if s.scanning { "${commas(it_count(s))} files" } else if s.current() != 0u32 { "click to go back" } else { "" }
+    words(foot, x, y + size * 0.72, r * 2.0, 15.0, ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center), white.with_alpha(show * 0.5), mut v)
+}
+
+fn it_count(s: State) -> u64 { if s.disk.nodes.len() == 0 { 0 } else { s.disk.nodes[0].count } }

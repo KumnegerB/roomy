@@ -1,0 +1,61 @@
+/// Squarified treemap layout: every block's area matches its size, and blocks stay close to square.
+namespace roomy
+
+@derive(Copy, Show)
+pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+/// The worst width-to-height ratio in a strip `side` long holding areas that sum to `sum`.
+priv fn worst(lo: f64, hi: f64, sum: f64, side: f64) -> f64 {
+    let s2 = sum * sum
+    let l2 = side * side
+    let a = l2 * hi / s2
+    let b = s2 / (l2 * lo)
+    if a > b { a } else { b }
+}
+
+/// One rectangle per size. `sizes` must be sorted largest first and hold no zeros.
+pub fn squarify(sizes: [u64], area: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    let total: f64 = 0.0
+    for s in sizes { total += s.to_f64() }
+    if total <= 0.0 || area.w <= 0.0 || area.h <= 0.0 { return out }
+    let scale = area.w.to_f64() * area.h.to_f64() / total
+    let x = area.x.to_f64()
+    let y = area.y.to_f64()
+    let w = area.w.to_f64()
+    let h = area.h.to_f64()
+    let i: u64 = 0
+    while i < sizes.len() {
+        let side = if w < h { w } else { h }
+        // Grow the strip while that keeps its blocks closer to square.
+        let hi = sizes[i].to_f64() * scale
+        let sum = hi
+        let end = i + 1
+        let ratio = worst(hi, hi, sum, side)
+        while end < sizes.len() {
+            let next = sizes[end].to_f64() * scale
+            let r = worst(next, hi, sum + next, side)
+            if r > ratio { break }
+            ratio = r
+            sum += next
+            end += 1
+        }
+        let last = end == sizes.len()
+        let thick = if last { if w < h { h } else { w } } else { sum / side }
+        let at: f64 = 0.0
+        for k in i..end {
+            let len = sizes[k].to_f64() * scale / sum * side
+            if w < h {
+                out.push(Rect { x: (x + at).to_f32(), y: y.to_f32(), w: len.to_f32(), h: thick.to_f32() })
+            } else {
+                out.push(Rect { x: x.to_f32(), y: (y + at).to_f32(), w: thick.to_f32(), h: len.to_f32() })
+            }
+            at += len
+        }
+        if w < h { y += thick; h -= thick } else { x += thick; w -= thick }
+        if w < 0.0 { w = 0.0 }
+        if h < 0.0 { h = 0.0 }
+        i = end
+    }
+    out
+}

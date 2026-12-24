@@ -1,0 +1,25 @@
+#!/bin/sh
+# Builds Roomy.app next to this script.
+set -e
+cd "$(dirname "$0")"
+PATH="$HOME/.blood/bin:$PATH"
+app=Roomy.app/Contents
+mkdir -p "$app/MacOS"
+blood build roomy.main -o "$app/MacOS/roomy"
+cat > "$app/Info.plist" <<'P'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Roomy</string>
+  <key>CFBundleIdentifier</key><string>local.roomy</string>
+  <key>CFBundleExecutable</key><string>roomy</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>Roomy reads file names and sizes to show what is using space.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Roomy reads file names and sizes to show what is using space.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Roomy reads file names and sizes to show what is using space.</string>
+</dict></plist>
+P
+codesign --force --sign - Roomy.app
+echo "Built $(pwd)/Roomy.app"

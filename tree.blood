@@ -1,0 +1,136 @@
+/// The tree both tabs draw: folders for disk, apps and their processes for memory.
+namespace roomy
+
+pub const NO_NODE: u32 = 4294967295u32
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A folder.
+    Dir
+    /// One file big enough to list by name.
+    File
+    /// Every smaller file in a folder, added together.
+    Small
+    /// An app, or a program that isn't part of one.
+    App
+    /// One process.
+    Proc
+    /// A process that belongs to macOS.
+    System
+}
+
+pub struct Node {
+    name: str
+    parent: u32
+    kind: Kind
+    size: u64 = 0
+    /// Files under this folder, or processes under this app.
+    count: u64 = 0
+    /// The folder exists but macOS wouldn't let us read it.
+    denied: bool = false
+    kids: Vec<u32> = []
+}
+
+pub struct Tree {
+    nodes: Vec<Node> = []
+}
+
+pub fn Tree.with_root(name: str, kind: Kind) -> Tree {
+    let t = Tree {}
+    t.nodes.push(Node { name: name.clone(), parent: NO_NODE, kind })
+    t
+}
+
+pub fn Tree.len(t: Tree) -> u32 { t.nodes.len().to_u32() }
+
+/// Adds a node without changing any totals.
+pub fn Tree.add(mut t: Tree, parent: u32, name: str, kind: Kind) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(Node { name: name.clone(), parent, kind })
+    t.nodes[parent.to_u64()].kids.push(id)
+    id
+}
+
+/// Adds `size` and `count` to a node and everything above it.
+pub fn Tree.grow(mut t: Tree, id: u32, size: u64, count: u64) {
+    let at = id
+    while at != NO_NODE {
+        let i = at.to_u64()
+        t.nodes[i].size += size
+        t.nodes[i].count += count
+        at = t.nodes[i].parent
+    }
+}
+
+/// A node's children, largest first, leaving out empty ones.
+pub fn Tree.ranked(t: Tree, id: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in t.nodes[id.to_u64()].kids { if t.nodes[k.to_u64()].size > 0 { out.push(k) } }
+    out.sort_by { (a: u32, b: u32) -> std.Ordering =>
+        let by_size = t.nodes[b.to_u64()].size.cmp(t.nodes[a.to_u64()].size)
+        if by_size == std.Ordering.Equal { a.cmp(b) } else { by_size }
+    }
+    out
+}
+
+/// The steps from the root down to `id`, both included.
+pub fn Tree.trail(t: Tree, id: u32) -> Vec<u32> {
+    let up: Vec<u32> = []
+    let at = id
+    while at != NO_NODE { up.push(at); at = t.nodes[at.to_u64()].parent }
+    let out: Vec<u32> = []
+    let i = up.len()
+    while i > 0 { i -= 1; out.push(up[i]) }
+    out
+}
+
+/// The full path of a disk node. The root's name is its own full path.
+pub fn Tree.path(t: Tree, id: u32) -> str {
+    let out = ""
+    for step in t.trail(id) {
+        if out.len() > 0 && !out.ends_with("/") { out.push("/") }
+        out.push(t.nodes[step.to_u64()].name)
+    }
+    out
+}
+
+/// The child of `id` with this name, if there is one.
+pub fn Tree.child_named(t: Tree, id: u32, name: str) -> Option<u32> {
+    for k in t.nodes[id.to_u64()].kids { if t.nodes[k.to_u64()].name == name { return .Some(k) } }
+    .None
+}
+
+/// `1.5 GB`. Disk sizes use powers of 1000 like Finder, memory uses 1024 like Activity Monitor.
+pub fn human(bytes: u64, step: u64) -> str {
+    if bytes < step { return "${bytes} B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let div = step
+    while unit < 3 && bytes / div >= step { div *= step; unit += 1 }
+    // Round to a tenth, or to a whole number from 100 up.
+    let tenths = (bytes / div) * 10 + ((bytes % div) * 10 + div / 2) / div
+    if tenths >= step * 10 && unit < 3 { return "1.0 ${units[unit + 1]}" }
+    if tenths >= 1000 { "${(tenths + 5) / 10} ${units[unit]}" } else { "${tenths / 10}.${tenths % 10} ${units[unit]}" }
+}
+
+/// `1,234,567`.
+pub fn commas(n: u64) -> str {
+    let raw = "${n}"
+    let out = ""
+    for i in 0..raw.len() {
+        if i > 0 && (raw.len() - i) % 3 == 0 { out.push(",") }
+        out.push(raw[i..i + 1])
+    }
+    out
+}
+
+/// A folder whose contents can usually be downloaded or built again.
+pub fn is_rebuildable(name: str) -> bool {
+    let known: [str; 20] = [
+        "node_modules", "Caches", "caches", ".cache", "DerivedData", "target", ".gradle", ".npm",
+        ".pnpm-store", ".yarn", ".next", ".turbo", "__pycache__", ".venv", "Pods", ".build",
+        "system-images", "CoreSimulator", ".Trash", "_cacache",
+    ]
+    for k in known { if name == k { return true } }
+    false
+}

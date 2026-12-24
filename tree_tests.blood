@@ -1,0 +1,54 @@
+namespace roomy
+
+test "sizes add up through every parent" {
+    let t = Tree.with_root("/home", .Dir)
+    let a = t.add(0u32, "a", .Dir)
+    let b = t.add(a, "b", .Dir)
+    t.grow(b, 700, 3)
+    t.grow(a, 300, 1)
+    assert t.nodes[0].size == 1000 && t.nodes[0].count == 4
+    assert t.nodes[a.to_u64()].size == 1000
+    assert t.nodes[b.to_u64()].size == 700
+    assert t.path(b) == "/home/a/b"
+}
+
+test "ranked puts the largest first and drops empty ones" {
+    let t = Tree.with_root("/", .Dir)
+    let small = t.add(0u32, "small", .Dir)
+    let _empty = t.add(0u32, "empty", .Dir)
+    let big = t.add(0u32, "big", .Dir)
+    t.grow(small, 1, 1)
+    t.grow(big, 9, 1)
+    assert t.ranked(0u32) == [big, small]
+    assert t.path(big) == "/big"
+}
+
+test "human sizes" {
+    assert human(0, 1000) == "0 B"
+    assert human(999, 1000) == "999 B"
+    assert human(1500, 1000) == "1.5 KB"
+    assert human(999_960, 1000) == "1.0 MB"
+    assert human(123_400_000, 1000) == "123 MB"
+    assert human(1_610_612_736, 1024) == "1.5 GB"
+    assert commas(0) == "0" && commas(999) == "999" && commas(1234567) == "1,234,567"
+}
+
+test "treemap blocks cover the area in proportion and stay inside it" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(30) + 1
+    let sizes: Vec<u64> = []
+    for _i in 0..n { sizes.push(random.pick(1_000_000) + 1) }
+    sizes.sort_by { (a: u64, b: u64) -> std.Ordering => b.cmp(a) }
+    let total: u64 = 0
+    for s in sizes { total += s }
+    let area = Rect { x: 10.0, y: 20.0, w: 800.0, h: 500.0 }
+    let rects = squarify(sizes, area)
+    assert rects.len() == sizes.len()
+    for i in 0..rects.len() {
+        let r = rects[i]
+        assert r.x >= 9.9 && r.y >= 19.9 && r.x + r.w <= 810.1 && r.y + r.h <= 520.1
+        let want = 400000.0 * sizes[i].to_f64() / total.to_f64()
+        let got = r.w.to_f64() * r.h.to_f64()
+        let off = if got > want { got - want } else { want - got }
+        assert off < 1.0 + want * 0.01
+    }
+}

@@ -1,0 +1,808 @@
+/// The moving picture. Every folder, file, app or process on screen is one `Item`, and an item always
+/// knows its place in all three forms (rings, blocks and bubbles), so changing form is a morph and
+/// opening a folder is a zoom. Nothing here draws: `paint.blood` does.
+namespace roomy
+
+pub const TAU: f32 = 6.2831855
+const PI: f32 = 3.1415927
+
+@derive(Copy, Eq, Show)
+pub enum Form { Rings, Blocks, Bubbles }
+
+pub fn Form.index(f: Form) -> u64 { match f { .Rings => 0, .Blocks => 1, .Bubbles => 2 } }
+
+const HIDDEN: Glide = Glide { x: 0.0, v: 0.0, to: 0.0 }
+
+/// A number on a spring: where it is, how fast it moves, and where it is going.
+@derive(Copy, Show, Eq)
+pub struct Glide { x: f32 = 0.0, v: f32 = 0.0, to: f32 = 0.0 }
+
+pub fn Glide.at(x: f32) -> Glide { Glide { x, v: 0.0, to: x } }
+
+/// One frame's worth of a spring that settles in about `seconds` without overshooting.
+@derive(Copy)
+pub struct Beat { dt: f32, w: f32, e: f32 }
+
+pub fn beat(dt: f32, seconds: f32) -> Beat {
+    let w = TAU / seconds
+    Beat { dt, w, e: std.f32.exp(-w * dt) }
+}
+
+/// Moves along the exact curve, so any frame rate gives the same motion. Returns whether it still moves.
+pub fn Glide.step(mut g: Glide, b: Beat) -> bool {
+    if g.x == g.to && g.v == 0.0 { return false }
+    let d = g.x - g.to
+    let t = (g.v + b.w * d) * b.dt
+    g.x = g.to + (d + t) * b.e
+    g.v = (g.v - b.w * t) * b.e
+    // Big numbers have coarser steps, so "close enough" has to grow with them or it never arrives.
+    let slack = g.to.abs() * 0.000004
+    if (g.x - g.to).abs() < 0.0006 + slack && g.v.abs() < 0.01 + slack * 4.0 { g.x = g.to; g.v = 0.0; return false }
+    true
+}
+
+// What each of an item's numbers means.
+pub const A0: u64 = 0   // rings: where the arc starts, clockwise from the top
+pub const DA: u64 = 1   // rings: how far it runs
+pub const R0: u64 = 2   // rings: inner radius
+pub const R1: u64 = 3   // rings: outer radius
+pub const BX: u64 = 4   // blocks: left, top, width, height
+pub const BY: u64 = 5
+pub const BW: u64 = 6
+pub const BH: u64 = 7
+pub const CX: u64 = 8   // bubbles: center and radius
+pub const CY: u64 = 9
+pub const CR: u64 = 10
+pub const RED: u64 = 11 // fill, linear light
+pub const GREEN: u64 = 12
+pub const BLUE_: u64 = 13
+pub const PARTS: u64 = 14
+
+/// Where something belongs in one layout.
+pub struct Want {
+    key: u64
+    /// `NO_NODE` for the group of everything too small to show.
+    node: u32
+    depth: u64
+    name: str
+    size: u64
+    ink: u32
+    /// Which forms show it.
+    show: [bool; 3]
+    /// In blocks, whether its contents are drawn inside it.
+    holds: bool = false
+    /// Neighbors differ slightly in brightness.
+    odd: bool = false
+    p: [f32; 14]
+}
+
+pub struct Item {
+    key: u64
+    node: u32
+    depth: u64
+    name: str
+    size: u64
+    ink: u32
+    show: [bool; 3]
+    holds: bool
+    odd: bool
+    /// False once it has left the layout and is only finishing its exit.
+    live: bool = true
+    p: [Glide; 14]
+    alpha: Glide = Glide {}
+    /// 1 under the pointer.
+    hot: Glide = Glide {}
+    /// Seconds before it starts to appear.
+    wait: f32 = 0.0
+}
+
+/// How the last layout becomes the next one.
+@derive(Copy, Eq)
+pub enum Change {
+    /// The same view with new numbers.
+    Same
+    /// Into or out of a folder, whichever the two layouts show.
+    Zoom
+    /// Something unrelated.
+    Swap
+}
+
+pub struct Stage {
+    items: Vec<Item> = []
+    form: Form = .Bubbles
+    /// How much of each form is showing. They add up to 1.
+    mix: [Glide; 3] = [Glide { x: 0.0, v: 0.0, to: 0.0 }, Glide { x: 0.0, v: 0.0, to: 0.0 }, Glide { x: 1.0, v: 0.0, to: 1.0 }]
+    area: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    root: u64 = 0
+    /// How many rings are showing.
+    levels: u64 = 4
+    /// 1 while something is under the pointer, which dims everything else.
+    focus: Glide = Glide {}
+    hover: Option<u64> = .None
+    /// The bubble being held.
+    held: Option<u64> = .None
+    pressed: Option<u64> = .None
+    dragged: bool = false
+    px: f32 = 0.0
+    py: f32 = 0.0
+    down_x: f32 = 0.0
+    down_y: f32 = 0.0
+    tip_x: Glide = Glide {}
+    tip_y: Glide = Glide {}
+    /// Seconds since something last disturbed the bubbles.
+    calm: f32 = 0.0
+    /// The number in the middle, in bytes.
+    total: Glide = Glide {}
+    /// Seconds of animation so far, for things that turn while scanning.
+    clock: f32 = 0.0
+    /// The last change was only new numbers, which deserve a small, quick move.
+    gentle: bool = false
+    /// macOS is set to reduce motion.
+    still: bool = false
+    busy: bool = true
+}
+
+pub fn mix_key(a: u64, b: u64) -> u64 {
+    let h = (a ^ (b.wrapping_add(0x9e3779b97f4a7c15u64))).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    h ^ (h >> 29)
+}
+
+pub fn name_key(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3u64) }
+    h
+}
+
+fn small(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn large(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn within(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+pub fn Stage.reach(st: Stage) -> f32 { small(st.area.w, st.area.h) * 0.5 }
+/// The radius of the disc in the middle of the rings.
+pub fn Stage.core(st: Stage) -> f32 { st.reach() * ring_edge(1, st.levels) }
+pub fn Stage.mid_x(st: Stage) -> f32 { st.area.x + st.area.w * 0.5 }
+pub fn Stage.mid_y(st: Stage) -> f32 { st.area.y + st.area.h * 0.5 }
+
+const DEEPEST: u64 = 4
+
+/// Where ring `depth` begins, as a share of the full radius, in a picture `levels` deep. Rings get
+/// thinner further out, and together they always fill the circle.
+fn ring_edge(depth: i64, levels: u64) -> f32 {
+    if depth <= 0 { return 0.0 }
+    let edges: [f32; 5] = if levels <= 1 { [0.44, 1.0, 1.0, 1.0, 1.0] }
+        else if levels == 2 { [0.36, 0.72, 1.0, 1.0, 1.0] }
+        else if levels == 3 { [0.32, 0.63, 0.84, 1.0, 1.0] }
+        else { [0.30, 0.58, 0.78, 0.91, 1.0] }
+    if depth > 5 { 1.0 } else { edges[(depth - 1).to_u64()] }
+}
+
+/// How many rings a layout has.
+fn levels_of(wants: Vec<Want>) -> u64 {
+    let most: u64 = 1
+    for w in wants { if w.depth > most { most = w.depth } }
+    most
+}
+
+pub fn key_of(tree: Tree, id: u32, space: u64) -> u64 {
+    // Memory is read afresh every time, so its ids change but its names don't.
+    if space == 0 { name_key(tree.nodes[id.to_u64()].name) } else { mix_key(space, id.to_u64()) }
+}
+
+/// Lays out everything from `root` down, four levels deep, in all three forms at once.
+pub fn plan(tree: Tree, root: u32, tinted: bool, space: u64, area: Rect) -> Vec<Want> {
+    let out: Vec<Want> = []
+    if area.w < 40.0 || area.h < 40.0 { return out }
+    let reach = small(area.w, area.h) * 0.5
+    let mx = area.x + area.w * 0.5
+    let my = area.y + area.h * 0.5
+    let top = tree.nodes[root.to_u64()]
+    out.push(Want {
+        key: key_of(tree, root, space), node: root, depth: 0, name: top.name.clone(), size: top.size
+        ink: CORE, show: [true, false, false]
+        p: [0.0, TAU, 0.0, 0.0, area.x, area.y, area.w, area.h, mx, my, reach, 0.0, 0.0, 0.0]
+    })
+    let whole = top.size.to_f64()
+    if whole <= 0.0 { set_rings(mut out, reach); return out }
+    let warm: Vec<bool> = [tinted]
+    let at: u64 = 0
+    // Parents come before their children, so the list grows as it is walked.
+    while at < out.len() {
+        let depth = out[at].depth + 1
+        let id = out[at].node
+        if depth > DEEPEST || id == NO_NODE || out.len() > 420 { at += 1; continue }
+        let ranked = tree.ranked(id)
+        let most: u64 = if depth == 1 { 60 } else if depth == 2 { 24 } else { 12 }
+        let least = whole * (if depth == 1 { 0.0004 } else { 0.0025 })
+        let kids: Vec<u32> = []
+        let sizes: Vec<u64> = []
+        let rest: u64 = 0
+        for k in ranked {
+            let size = tree.nodes[k.to_u64()].size
+            if kids.len() < most && size.to_f64() >= least { kids.push(k); sizes.push(size) } else { rest += size }
+        }
+        let hidden = ranked.len() - kids.len()
+        // The layout needs largest first, and the leftovers can add up to a lot.
+        let rest_at = sizes.len()
+        if rest > 0 {
+            let i: u64 = 0
+            while i < sizes.len() && sizes[i] >= rest { i += 1 }
+            rest_at = i
+            sizes.insert(i, rest) catch { _ => {} }
+            kids.insert(i, NO_NODE) catch { _ => {} }
+        }
+        if kids.len() == 0 { at += 1; continue }
+
+        let pa = out[at].p
+        let parent_key = out[at].key
+        let inner = if depth == 1 {
+            area
+        } else {
+            let head: f32 = if depth == 2 { 40.0 } else { 23.0 }
+            Rect { x: pa[BX] + 5.0, y: pa[BY] + head, w: pa[BW] - 11.0, h: pa[BH] - head - 6.0 }
+        }
+        let room = depth == 1 || (depth == 2 && pa[BW] >= 96.0 && pa[BH] >= 84.0) || (depth == 3 && out[at].show[1] && pa[BW] >= 110.0 && pa[BH] >= 76.0)
+        let boxes = if room { squarify(sizes, inner) } else { Vec.new<Rect>() }
+        if room && depth > 1 { out[at].holds = true }
+        let sum: f64 = 0.0
+        for s in sizes { sum += s.to_f64() }
+        let angle = pa[A0]
+        let was_warm = warm[at]
+        for i in 0..kids.len() {
+            let k = kids[i]
+            let gone = k == NO_NODE
+            let share = (sizes[i].to_f64() / sum).to_f32()
+            let da = pa[DA] * share
+            let b = if room && i < boxes.len() { boxes[i] } else { Rect { x: pa[BX], y: pa[BY], w: pa[BW], h: pa[BH] } }
+            let r = std.f32.sqrt(share * area.w * area.h * 0.52 / PI)
+            let hot = was_warm || (!gone && tree.nodes[k.to_u64()].kind is .Dir && is_rebuildable(tree.nodes[k.to_u64()].name))
+            let ink: u32 = if gone { GRAY } else {
+                match tree.nodes[k.to_u64()].kind {
+                    .Dir | .File => if hot { ORANGE } else { BLUE }
+                    .Small => if hot { ORANGE } else { GRAY }
+                    .App => BLUE
+                    .System => TEAL
+                    .Proc => if tree.nodes[tree.nodes[k.to_u64()].parent.to_u64()].kind is .System { TEAL } else { BLUE }
+                }
+            }
+            out.push(Want {
+                key: if gone { mix_key(parent_key, 0x7e57u64) } else { key_of(tree, k, space) }
+                node: k, depth, size: sizes[i], ink, odd: i % 2 == 1
+                name: if gone { "${commas(hidden)} more" } else { tree.nodes[k.to_u64()].name.clone() }
+                show: [da > 0.004, room && b.w > 3.0 && b.h > 3.0, depth == 1]
+                p: [angle, da, 0.0, 0.0, b.x, b.y, b.w, b.h
+                    if depth == 1 { mx } else { pa[CX] }, if depth == 1 { my } else { pa[CY] }
+                    if depth == 1 { within(r, 5.0, reach * 0.82) } else { 0.0 }, 0.0, 0.0, 0.0]
+            })
+            warm.push(hot)
+            angle += da
+        }
+        at += 1
+    }
+    set_rings(mut out, reach)
+    scatter(mut out, area)
+    out
+}
+
+/// Ring sizes depend on how deep the whole layout turned out to be.
+fn set_rings(mut wants: Vec<Want>, reach: f32) {
+    let levels = levels_of(wants)
+    for i in 0..wants.len() {
+        let d = wants[i].depth.to_i64()
+        wants[i].p[R0] = reach * ring_edge(d, levels)
+        wants[i].p[R1] = reach * ring_edge(d + 1, levels)
+    }
+}
+
+/// Starts the bubbles on a sunflower spiral, biggest in the middle, then lets them push apart.
+fn scatter(mut wants: Vec<Want>, area: Rect) {
+    let mx = area.x + area.w * 0.5
+    let my = area.y + area.h * 0.5
+    let picks: Vec<u64> = []
+    for i in 0..wants.len() { if wants[i].depth == 1 { picks.push(i) } }
+    let covered: f32 = 0.0
+    for n in 0..picks.len() {
+        let i = picks[n]
+        let r = wants[i].p[CR]
+        let far = if n == 0 { 0.0 } else { std.f32.sqrt(covered / PI) * 1.05 + r * 0.55 }
+        let turn = n.to_f32() * 2.3999632
+        wants[i].p[CX] = mx + std.f32.cos(turn) * far * large(1.0, area.w / area.h * 0.8)
+        wants[i].p[CY] = my + std.f32.sin(turn) * far
+        covered += PI * r * r
+    }
+    for _round in 0..60 {
+        for a in 0..picks.len() {
+            let i = picks[a]
+            wants[i].p[CX] += (mx - wants[i].p[CX]) * 0.02
+            wants[i].p[CY] += (my - wants[i].p[CY]) * 0.03
+            for b in a + 1..picks.len() {
+                let j = picks[b]
+                let (dx, dy, push) = overlap(wants[i].p[CX], wants[i].p[CY], wants[i].p[CR], wants[j].p[CX], wants[j].p[CY], wants[j].p[CR])
+                if push > 0.0 {
+                    let lean = share_of(wants[i].p[CR], wants[j].p[CR])
+                    wants[i].p[CX] -= dx * push * lean
+                    wants[i].p[CY] -= dy * push * lean
+                    wants[j].p[CX] += dx * push * (1.0 - lean)
+                    wants[j].p[CY] += dy * push * (1.0 - lean)
+                }
+            }
+            let r = wants[i].p[CR]
+            wants[i].p[CX] = within(wants[i].p[CX], area.x + r, large(area.x + r, area.x + area.w - r))
+            wants[i].p[CY] = within(wants[i].p[CY], area.y + r, large(area.y + r, area.y + area.h - r))
+        }
+    }
+}
+
+const NOWHERE: u64 = 18446744073709551615u64
+const GAP: f32 = 3.0
+
+/// The direction from one bubble to another, and how far they are into each other.
+fn overlap(ax: f32, ay: f32, ar: f32, bx: f32, by: f32, br: f32) -> (f32, f32, f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let need = ar + br + GAP
+    let d2 = dx * dx + dy * dy
+    if d2 >= need * need { return (0.0, 0.0, 0.0) }
+    let d = std.f32.sqrt(d2)
+    if d < 0.001 { return (1.0, 0.0, need) }
+    (dx / d, dy / d, need - d)
+}
+
+/// How much of a push the first bubble takes: big ones barely move.
+fn share_of(ar: f32, br: f32) -> f32 {
+    let a = ar * ar + 1.0
+    let b = br * br + 1.0
+    b / (a + b)
+}
+
+/// Where a place in the old layout sits once `q` (at `depth`) has grown to fill the view.
+fn zoomed(p: [f32; 14], depth: u64, q: [f32; 14], q_depth: u64, st: Stage) -> [f32; 14] {
+    let out = p
+    let reach = st.reach()
+    let from = within((p[A0] - q[A0]) / large(q[DA], 0.0001) * TAU, 0.0, TAU)
+    let to = within((p[A0] + p[DA] - q[A0]) / large(q[DA], 0.0001) * TAU, 0.0, TAU)
+    let d = depth.to_i64() - q_depth.to_i64()
+    out[A0] = from
+    out[DA] = to - from
+    out[R0] = reach * ring_edge(d, st.levels)
+    out[R1] = reach * ring_edge(d + 1, st.levels)
+    let kx = st.area.w / large(q[BW], 1.0)
+    let ky = st.area.h / large(q[BH], 1.0)
+    out[BX] = st.area.x + (p[BX] - q[BX]) * kx
+    out[BY] = st.area.y + (p[BY] - q[BY]) * ky
+    out[BW] = p[BW] * kx
+    out[BH] = p[BH] * ky
+    let k = small(reach / large(q[CR], 1.0), 5.0)
+    out[CX] = st.mid_x() + (p[CX] - q[CX]) * k
+    out[CY] = st.mid_y() + (p[CY] - q[CY]) * k
+    out[CR] = p[CR] * k
+    out
+}
+
+/// The way back: where a full-view place sits inside `q`.
+fn tucked(p: [f32; 14], depth: u64, q: [f32; 14], q_depth: u64, st: Stage) -> [f32; 14] {
+    let out = p
+    let reach = st.reach()
+    let d = (depth + q_depth).to_i64()
+    out[A0] = q[A0] + p[A0] / TAU * q[DA]
+    out[DA] = p[DA] / TAU * q[DA]
+    out[R0] = reach * ring_edge(d, st.levels)
+    out[R1] = reach * ring_edge(d + 1, st.levels)
+    let kx = q[BW] / large(st.area.w, 1.0)
+    let ky = q[BH] / large(st.area.h, 1.0)
+    out[BX] = q[BX] + (p[BX] - st.area.x) * kx
+    out[BY] = q[BY] + (p[BY] - st.area.y) * ky
+    out[BW] = p[BW] * kx
+    out[BH] = p[BH] * ky
+    let k = q[CR] / large(reach, 1.0) * 0.8
+    out[CX] = q[CX] + (p[CX] - st.mid_x()) * k
+    out[CY] = q[CY] + (p[CY] - st.mid_y()) * k
+    out[CR] = p[CR] * k
+    out
+}
+
+/// Shrunk to nothing where it stands.
+fn folded(p: [f32; 14]) -> [f32; 14] {
+    let out = p
+    out[A0] = p[A0] + p[DA] * 0.5
+    out[DA] = 0.0
+    out[BX] = p[BX] + p[BW] * 0.5
+    out[BY] = p[BY] + p[BH] * 0.5
+    out[BW] = 0.0
+    out[BH] = 0.0
+    out[CR] = 0.0
+    out
+}
+
+/// Gathered at the center of the view.
+fn gathered(p: [f32; 14], st: Stage) -> [f32; 14] {
+    let out = p
+    out[DA] = p[DA] * 0.2
+    out[R0] = 0.0
+    out[R1] = 0.0
+    out[BX] = st.mid_x()
+    out[BY] = st.mid_y()
+    out[BW] = 0.0
+    out[BH] = 0.0
+    out[CX] = st.mid_x() + (p[CX] - st.mid_x()) * 0.15
+    out[CY] = st.mid_y() + (p[CY] - st.mid_y()) * 0.15
+    out[CR] = 0.0
+    out
+}
+
+/// The fill an item should have: its meaning sets the hue, its depth only the brightness.
+fn fill_for(ink: u32, depth: u64, holds: bool, odd: bool, form: Form) -> ui.Color {
+    if ink == CORE { return rgb(CORE) }
+    let dark = rgb(0x0b0b0eu32)
+    let base = rgb(ink)
+    let sink: f32 = if form is .Blocks {
+        if holds { if depth == 1 { 0.70 } else { 0.50 } } else { 0.0 }
+    } else if depth <= 1 { 0.0 } else if depth == 2 { 0.20 } else if depth == 3 { 0.38 } else { 0.54 }
+    let c = ui.Color.over_srgb(base, dark, sink)
+    if odd && !holds { ui.Color.over_srgb(c, dark, 0.09) } else { c }
+}
+
+fn aim_fill(mut it: Item, form: Form) {
+    let c = fill_for(it.ink, it.depth, it.holds, it.odd, form)
+    it.p[RED].to = c.r
+    it.p[GREEN].to = c.g
+    it.p[BLUE_].to = c.b
+}
+
+/// Switches to a new layout. What is in both glides across, what is new grows out of where it came
+/// from, and what is gone leaves the way the zoom carries it.
+pub fn Stage.show(mut st: Stage, wants: Vec<Want>, change: Change) {
+    if wants.len() == 0 { return }
+    // A refresh never cuts a zoom short.
+    st.gentle = change is .Same && (st.gentle || !st.busy)
+    st.busy = true
+    // New numbers for the same bubbles only nudge them. They should settle again almost at once.
+    if !(change is .Same) { st.calm = 0.0; if st.px < 0.0 { st.hover = .None } }
+    let nudged = false
+    let old_root = st.root
+    let new_root = wants[0].key
+    st.levels = levels_of(wants)
+    let where_is: Map<u64, u64> = Map.new()
+    for i in 0..st.items.len() { if st.items[i].live { where_is.insert(st.items[i].key, i) } }
+
+    // Zooming in: the new root was on screen. Zooming out: the old root still is.
+    let into: Option<([f32; 14], u64)> = .None
+    let from: Option<([f32; 14], u64)> = .None
+    if change is .Zoom {
+        let i = where_is.get(new_root) catch { _ => NOWHERE }
+        if i != NOWHERE {
+            if st.items[i].depth > 0 {
+                let q = targets(st.items[i])
+                q[CX] = st.items[i].p[CX].x
+                q[CY] = st.items[i].p[CY].x
+                into = .Some((q, st.items[i].depth))
+            }
+        }
+        if into.is_none() {
+            for w in wants { if w.key == old_root && w.depth > 0 { from = .Some((w.p, w.depth)) } }
+        }
+    }
+    let unrelated = change is .Swap || (change is .Zoom && into.is_none() && from.is_none())
+
+    for i in 0..st.items.len() { st.items[i].live = false }
+    let fresh: u64 = 0
+    for w in wants {
+        let found = where_is.get(w.key) catch { _ => NOWHERE }
+        if found != NOWHERE {
+            let i = found
+            st.items[i].live = true
+            st.items[i].node = w.node
+            st.items[i].depth = w.depth
+            st.items[i].size = w.size
+            st.items[i].ink = w.ink
+            st.items[i].show = w.show
+            st.items[i].holds = w.holds
+            st.items[i].odd = w.odd
+            if st.items[i].name != w.name { st.items[i].name = w.name.clone() }
+            for k in 0..RED {
+                // A bubble that is already floating stays where it floated to.
+                if (k == CX || k == CY) && w.depth == 1 && change is .Same { continue }
+                // Nor does it move for a change too small to see.
+                if k == CR && change is .Same && (st.items[i].p[CR].to - w.p[CR]).abs() < 0.7 { continue }
+                if k == CR && w.depth == 1 && st.items[i].p[CR].to != w.p[CR] { nudged = true }
+                st.items[i].p[k].to = w.p[k]
+            }
+            aim_fill(mut st.items[i], st.form)
+        } else {
+            let start = if into is .Some((q, d)) { tucked(w.p, w.depth, q, d, st) }
+                else if from is .Some((q, d)) { zoomed(w.p, w.depth, q, d, st) }
+                else if unrelated { gathered(w.p, st) }
+                else { folded(w.p) }
+            let it = Item {
+                key: w.key, node: w.node, depth: w.depth, name: w.name.clone(), size: w.size, ink: w.ink
+                show: w.show, holds: w.holds, odd: w.odd
+                p: [Glide { x: 0.0, v: 0.0, to: 0.0 }; 14]
+                wait: if unrelated { small(fresh.to_f32() * 0.007, 0.4) } else if w.depth > 1 { 0.0 } else { small(fresh.to_f32() * 0.004, 0.12) }
+            }
+            for k in 0..RED { it.p[k] = Glide { x: start[k], v: 0.0, to: w.p[k] } }
+            aim_fill(mut it, st.form)
+            for k in RED..PARTS { it.p[k].x = it.p[k].to }
+            if w.depth == 1 { nudged = true }
+            st.items.push(move it)
+            fresh += 1
+        }
+    }
+    for i in 0..st.items.len() {
+        if st.items[i].live || st.items[i].alpha.to < 0.0 { continue }
+        let now = targets(st.items[i])
+        now[CX] = st.items[i].p[CX].x
+        now[CY] = st.items[i].p[CY].x
+        let end = if into is .Some((q, d)) { zoomed(now, st.items[i].depth, q, d, st) }
+            else if from is .Some((q, d)) { tucked(now, st.items[i].depth, q, d, st) }
+            else if unrelated { gathered(now, st) }
+            else { folded(now) }
+        for k in 0..RED { st.items[i].p[k].to = end[k] }
+        st.items[i].hot.to = 0.0
+    }
+    if nudged { st.calm = small(st.calm, 1.5) }
+    st.root = new_root
+    st.total.to = wants[0].size.to_f32()
+    if unrelated { st.total.x = 0.0; st.total.v = 0.0 }
+    if st.held is .Some(k) { if !has_key(wants, k) { st.held = .None } }
+    // Drawing goes in this order: leaving things at the back, then parents before their children.
+    st.items.sort_by { (a: Item, b: Item) -> std.Ordering =>
+        let x = a.depth + (if a.live { 100u64 } else { 0u64 })
+        let y = b.depth + (if b.live { 100u64 } else { 0u64 })
+        x.cmp(y)
+    }
+    st.aim()
+    st.find_hover()
+}
+
+fn has_key(wants: Vec<Want>, key: u64) -> bool {
+    for w in wants { if w.key == key { return true } }
+    false
+}
+
+fn targets(it: Item) -> [f32; 14] {
+    let out: [f32; 14] = [0.0; 14]
+    for k in 0..PARTS { out[k] = it.p[k].to }
+    out
+}
+
+/// Sets every target that depends on the form.
+fn Stage.aim(mut st: Stage) {
+    let f = st.form.index()
+    for i in 0..3 { st.mix[i].to = if i == f { 1.0 } else { 0.0 } }
+    for i in 0..st.items.len() {
+        st.items[i].alpha.to = if st.items[i].live && st.items[i].show[f] { 1.0 } else { 0.0 }
+        if st.items[i].live { aim_fill(mut st.items[i], st.form) }
+    }
+}
+
+pub fn Stage.set_form(mut st: Stage, form: Form) {
+    if st.form == form { return }
+    st.form = form
+    st.gentle = false
+    st.busy = true
+    st.calm = 0.0
+    st.held = .None
+    st.aim()
+    st.find_hover()
+}
+
+/// Lets one item carry on as another, which is how a place on the start screen becomes its scan.
+pub fn Stage.rename(mut st: Stage, key: u64, next: u64) {
+    for i in 0..st.items.len() { if st.items[i].live && st.items[i].key == key { st.items[i].key = next } }
+}
+
+/// The topmost thing at a point.
+pub fn Stage.pick(st: Stage, x: f32, y: f32) -> Option<u64> {
+    let f = st.form.index()
+    if st.mix[f].x < 0.6 { return .None }
+    let dx = x - st.mid_x()
+    let dy = y - st.mid_y()
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    let turn = std.f32.atan2(dx, -dy)
+    if turn < 0.0 { turn += TAU }
+    let i = st.items.len()
+    while i > 0 {
+        i -= 1
+        let it = st.items[i]
+        if !it.live || !it.show[f] || it.alpha.x < 0.3 { continue }
+        let hit = match st.form {
+            .Rings => far >= it.p[R0].x && far < it.p[R1].x && turn >= it.p[A0].x && turn < it.p[A0].x + it.p[DA].x
+            .Blocks => x >= it.p[BX].x && x < it.p[BX].x + it.p[BW].x && y >= it.p[BY].x && y < it.p[BY].x + it.p[BH].x
+            .Bubbles => {
+                let ex = x - it.p[CX].x
+                let ey = y - it.p[CY].x
+                ex * ex + ey * ey < it.p[CR].x * it.p[CR].x
+            }
+        }
+        if hit { return .Some(it.key) }
+    }
+    .None
+}
+
+pub fn Stage.item(st: Stage, key: u64) -> Option<u64> {
+    for i in 0..st.items.len() { if st.items[i].live && st.items[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn Stage.find_hover(mut st: Stage) {
+    if st.held.is_some() { return }
+    // With the pointer elsewhere, keep what the list lit up.
+    st.set_hover(if st.px < 0.0 { st.hover } else { st.pick(st.px, st.py) })
+}
+
+pub fn Stage.set_hover(mut st: Stage, key: Option<u64>) {
+    if st.hover != key { st.hover = key; st.busy = true }
+    // What is inside the hovered item lights up with it.
+    let span: Option<(f32, f32, u64)> = .None
+    if key is .Some(k) {
+        if st.item(k) is .Some(i) {
+            let it = st.items[i]
+            if it.depth > 0 { span = .Some((it.p[A0].to, it.p[A0].to + it.p[DA].to, it.depth)) }
+        }
+    }
+    st.focus.to = if span.is_some() { 1.0 } else { 0.0 }
+    for i in 0..st.items.len() {
+        let to: f32 = 0.0
+        if span is .Some((a, b, d)) {
+            let it = st.items[i]
+            if key == .Some(it.key) { to = 1.0 }
+            else if it.depth > d && it.p[A0].to >= a - 0.0001 && it.p[A0].to + it.p[DA].to <= b + 0.0001 { to = 0.55 }
+        }
+        if st.items[i].hot.to != to { st.items[i].hot.to = to; st.busy = true }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Touch { Down, Move, Up, Leave }
+
+/// Follows the pointer. Returns the item that was clicked, if one was.
+pub fn Stage.touch(mut st: Stage, what: Touch, x: f32, y: f32) -> Option<u64> {
+    let clicked: Option<u64> = .None
+    match what {
+        .Down => {
+            st.px = x; st.py = y; st.down_x = x; st.down_y = y
+            st.dragged = false
+            st.pressed = st.pick(x, y)
+            if st.form is .Bubbles { st.held = st.pressed }
+        }
+        .Move => {
+            if st.hover.is_none() && st.tip_x.v == 0.0 { st.tip_x.x = x; st.tip_y.x = y }
+            st.px = x; st.py = y
+            let dx = x - st.down_x
+            let dy = y - st.down_y
+            if st.pressed.is_some() && dx * dx + dy * dy > 25.0 { st.dragged = true; st.calm = 0.0 }
+        }
+        .Up => {
+            st.px = x; st.py = y
+            if !st.dragged && st.pressed.is_some() && st.pick(x, y) == st.pressed { clicked = st.pressed }
+            st.pressed = .None
+            st.held = .None
+        }
+        .Leave => { if st.pressed.is_none() { st.px = -1.0; st.py = -1.0; st.hover = .None } }
+    }
+    st.tip_x.to = st.px
+    st.tip_y.to = st.py
+    st.busy = true
+    st.find_hover()
+    clicked
+}
+
+/// Moves everything on by `dt` seconds.
+pub fn Stage.step(mut st: Stage, dt: f32, turning: bool) {
+    if st.still { st.land(); return }
+    let move_ = beat(dt, if st.gentle { 0.42 } else { 0.62 })
+    let fade_in = beat(dt, 0.40)
+    let fade_out = beat(dt, 0.34)
+    let quick = beat(dt, 0.24)
+    let morph = beat(dt, 0.80)
+    let going = turning
+    st.clock += dt
+    for i in 0..3 { if st.mix[i].step(morph) { going = true } }
+    if st.focus.step(quick) { going = true }
+    if st.total.step(beat(dt, if st.gentle { 0.35 } else { 0.7 })) { going = true }
+    if (st.total.x - st.total.to).abs() < st.total.to.abs() * 0.0005 + 1.0 { st.total = Glide.at(st.total.to) }
+    if st.tip_x.step(quick) { going = true }
+    if st.tip_y.step(quick) { going = true }
+    let floating = st.form is .Bubbles
+    for i in 0..st.items.len() {
+        if st.items[i].wait > 0.0 { st.items[i].wait -= dt; going = true; continue }
+        let free = floating && st.items[i].live && st.items[i].depth == 1
+        for k in 0..PARTS {
+            if free && (k == CX || k == CY) { continue }
+            // Forms that aren't showing have nobody to glide for.
+            let of: u64 = if k < BX { 0 } else if k < CX { 1 } else { 2 }
+            if k < RED && st.mix[of] == HIDDEN { st.items[i].p[k] = Glide.at(st.items[i].p[k].to); continue }
+            if st.items[i].p[k].step(move_) {
+                // A fiftieth of a point is as good as there.
+                if k >= R0 && k < RED && (st.items[i].p[k].x - st.items[i].p[k].to).abs() < 0.02 && st.items[i].p[k].v.abs() < 1.0 { st.items[i].p[k] = Glide.at(st.items[i].p[k].to) } else { going = true }
+            }
+        }
+        let fade = if st.items[i].alpha.to > 0.5 { fade_in } else { fade_out }
+        if st.items[i].alpha.step(fade) { going = true }
+        if st.items[i].hot.step(quick) { going = true }
+    }
+    st.items.retain { (it: Item) -> bool => it.live || it.alpha.x > 0.004 }
+    if floating && st.float(dt) { going = true }
+    if going { st.find_hover() }
+    st.busy = going
+}
+
+/// Jumps to the end, for people who asked macOS to reduce motion.
+fn Stage.land(mut st: Stage) {
+    for i in 0..3 { st.mix[i] = Glide.at(st.mix[i].to) }
+    st.focus = Glide.at(st.focus.to)
+    st.total = Glide.at(st.total.to)
+    st.tip_x = Glide.at(st.tip_x.to)
+    st.tip_y = Glide.at(st.tip_y.to)
+    for i in 0..st.items.len() {
+        st.items[i].wait = 0.0
+        for k in 0..PARTS { st.items[i].p[k] = Glide.at(st.items[i].p[k].to) }
+        st.items[i].alpha = Glide.at(st.items[i].alpha.to)
+        st.items[i].hot = Glide.at(st.items[i].hot.to)
+    }
+    st.items.retain { (it: Item) -> bool => it.live }
+    if st.held.is_some() { let _ = st.float(0.016) } else { st.busy = false }
+}
+
+/// Bubbles are drawn to the middle, can't overlap, and can be picked up and thrown.
+fn Stage.float(mut st: Stage, dt: f32) -> bool {
+    let ids: Vec<u64> = []
+    for i in 0..st.items.len() { if st.items[i].live && st.items[i].depth == 1 && st.items[i].wait <= 0.0 { ids.push(i) } }
+    st.calm += dt
+    if st.held.is_some() { st.calm = 0.0 }
+    // They settle more firmly the longer nothing happens, so the window can go idle.
+    let drag = std.f32.exp(-(2.6 + large(0.0, st.calm - 1.2) * 14.0) * dt)
+    let mx = st.mid_x()
+    let my = st.mid_y()
+    let wide = small(1.0, st.area.h / large(st.area.w, 1.0) * 1.15)
+    let was_x: Vec<f32> = []
+    let was_y: Vec<f32> = []
+    for i in ids {
+        was_x.push(st.items[i].p[CX].x)
+        was_y.push(st.items[i].p[CY].x)
+        if st.held == .Some(st.items[i].key) {
+            st.items[i].p[CX].x += (st.px - st.items[i].p[CX].x) * (1.0 - std.f32.exp(-22.0 * dt))
+            st.items[i].p[CY].x += (st.py - st.items[i].p[CY].x) * (1.0 - std.f32.exp(-22.0 * dt))
+        } else {
+            let vx = (st.items[i].p[CX].v + (mx - st.items[i].p[CX].x) * 16.0 * wide * dt) * drag
+            let vy = (st.items[i].p[CY].v + (my - st.items[i].p[CY].x) * 16.0 * dt) * drag
+            st.items[i].p[CX].x += vx * dt
+            st.items[i].p[CY].x += vy * dt
+        }
+    }
+    for _round in 0..6 {
+        for a in 0..ids.len() {
+            let i = ids[a]
+            for b in a + 1..ids.len() {
+                let j = ids[b]
+                let ar = st.items[i].p[CR].x
+                let br = st.items[j].p[CR].x
+                let (dx, dy, push) = overlap(st.items[i].p[CX].x, st.items[i].p[CY].x, ar, st.items[j].p[CX].x, st.items[j].p[CY].x, br)
+                if push <= 0.0 { continue }
+                let lean = if st.held == .Some(st.items[i].key) { 0.0 } else if st.held == .Some(st.items[j].key) { 1.0 } else { share_of(ar, br) }
+                st.items[i].p[CX].x -= dx * push * lean * 0.8
+                st.items[i].p[CY].x -= dy * push * lean * 0.8
+                st.items[j].p[CX].x += dx * push * (1.0 - lean) * 0.8
+                st.items[j].p[CY].x += dy * push * (1.0 - lean) * 0.8
+            }
+            let r = st.items[i].p[CR].x
+            st.items[i].p[CX].x = within(st.items[i].p[CX].x, st.area.x + r, large(st.area.x + r, st.area.x + st.area.w - r))
+            st.items[i].p[CY].x = within(st.items[i].p[CY].x, st.area.y + r, large(st.area.y + r, st.area.y + st.area.h - r))
+        }
+    }
+    let fastest: f32 = 0.0
+    for a in 0..ids.len() {
+        let i = ids[a]
+        // Speed is how far each one really got, so bubbles pressed together come to rest.
+        let vx = within((st.items[i].p[CX].x - was_x[a]) / dt, -2600.0, 2600.0)
+        let vy = within((st.items[i].p[CY].x - was_y[a]) / dt, -2600.0, 2600.0)
+        fastest = large(fastest, large(vx.abs(), vy.abs()))
+        st.items[i].p[CX] = Glide { x: st.items[i].p[CX].x, v: vx, to: st.items[i].p[CX].x }
+        st.items[i].p[CY] = Glide { x: st.items[i].p[CY].x, v: vy, to: st.items[i].p[CY].x }
+    }
+    if st.held.is_some() { return true }
+    if (st.calm > 0.6 && fastest < 5.0) || st.calm > 4.0 {
+        for i in ids { st.items[i].p[CX].v = 0.0; st.items[i].p[CY].v = 0.0 }
+        return false
+    }
+    true
+}

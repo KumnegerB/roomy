@@ -1,0 +1,123 @@
+namespace roomy
+
+fn sample_tree() -> Tree {
+    let t = Tree.with_root("/top", .Dir)
+    let a = t.add(0u32, "a", .Dir)
+    let b = t.add(0u32, "b", .Dir)
+    let c = t.add(a, "c", .Dir)
+    let d = t.add(a, "d", .File)
+    let e = t.add(c, "e", .File)
+    let f = t.add(b, "node_modules", .Dir)
+    let g = t.add(f, "g", .File)
+    t.grow(d, 3000, 1)
+    t.grow(e, 3000, 1)
+    t.grow(g, 4000, 1)
+    t
+}
+
+const VIEW: Rect = Rect { x: 24.0, y: 64.0, w: 1132.0, h: 636.0 }
+
+/// Runs the stage until it is still. Returns how many frames that took.
+fn settle(mut st: Stage) -> u64 {
+    for i in 0..1200 { if !st.busy { return i } ; st.step(1.0 / 120.0, false) }
+    1200
+}
+
+test "a spring always arrives, however big the number" {
+    let b = beat(1.0 / 120.0, 0.62)
+    for to in [0.5f32, 6.28, 1132.0, 5000.0] {
+        let g = Glide { x: 0.0, v: 0.0, to }
+        let n: u64 = 0
+        while n < 1200 && g.step(b) { n += 1 }
+        assert n < 600
+        assert g.x == to
+    }
+}
+
+test "rings fill the circle and children stay inside their parent" {
+    let wants = plan(sample_tree(), 0u32, false, 7, VIEW)
+    let first: f32 = 0.0
+    for w in wants { if w.depth == 1 { first += w.p[DA] } }
+    assert (first - TAU).abs() < 0.001
+    for w in wants { assert w.p[A0] >= -0.001 && w.p[A0] + w.p[DA] <= TAU + 0.001 }
+}
+
+test "what can be rebuilt colors everything inside it" {
+    for w in plan(sample_tree(), 0u32, false, 7, VIEW) {
+        if w.name == "g" || w.name == "node_modules" { assert w.ink == ORANGE }
+        if w.name == "e" { assert w.ink == BLUE }
+    }
+}
+
+test "opening a folder and coming back ends where it began" {
+    let t = sample_tree()
+    let st = Stage { area: VIEW, form: .Rings }
+    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    assert settle(mut st) < 1200
+    let before = st.items.len()
+    st.show(plan(t, 1u32, false, 7, VIEW), .Zoom)
+    assert settle(mut st) < 1200
+    assert st.root == key_of(t, 1u32, 7)
+    st.show(plan(t, 0u32, false, 7, VIEW), .Zoom)
+    assert settle(mut st) < 1200
+    assert st.items.len() == before
+    for w in plan(t, 0u32, false, 7, VIEW) {
+        let i = st.item(w.key) ?? 999
+        assert i < st.items.len()
+        for k in 0..CX { assert (st.items[i].p[k].x - w.p[k]).abs() < 0.1 }
+    }
+}
+
+test "bubbles come to rest without overlapping, and a click finds the right one" {
+    let t = sample_tree()
+    let st = Stage { area: VIEW }
+    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    assert settle(mut st) < 1200
+    let a = st.items[st.item(key_of(t, 1u32, 7)) ?? 0]
+    let b = st.items[st.item(key_of(t, 2u32, 7)) ?? 0]
+    let dx = a.p[CX].x - b.p[CX].x
+    let dy = a.p[CY].x - b.p[CY].x
+    assert std.f32.sqrt(dx * dx + dy * dy) > a.p[CR].x + b.p[CR].x - 1.0
+    let x = a.p[CX].x
+    let y = a.p[CY].x
+    let _ = st.touch(.Down, x, y)
+    assert st.touch(.Up, x, y) == .Some(key_of(t, 1u32, 7))
+}
+
+test "dragging a bubble moves it and is not a click" {
+    let t = sample_tree()
+    let st = Stage { area: VIEW }
+    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    let _ = settle(mut st)
+    let i = st.item(key_of(t, 2u32, 7)) ?? 0
+    let x = st.items[i].p[CX].x
+    let y = st.items[i].p[CY].x
+    let _ = st.touch(.Down, x, y)
+    let _ = st.touch(.Move, x, y + 90.0)
+    for _n in 0..30 { st.step(1.0 / 120.0, false) }
+    assert (st.items[i].p[CY].x - y).abs() > 20.0
+    assert st.touch(.Up, x, y + 90.0).is_none()
+}
+
+test "a refresh with the same numbers doesn't set the bubbles moving" {
+    let t = sample_tree()
+    let st = Stage { area: VIEW }
+    st.show(plan(t, 0u32, false, 0, VIEW), .Swap)
+    let _ = settle(mut st)
+    st.show(plan(t, 0u32, false, 0, VIEW), .Same)
+    assert settle(mut st) <= 2
+}
+
+test "what the list lights up stays lit while things move" {
+    let t = sample_tree()
+    let st = Stage { area: VIEW }
+    st.show(plan(t, 0u32, false, 7, VIEW), .Swap)
+    let key = key_of(t, 1u32, 7)
+    st.px = -1.0
+    st.set_hover(.Some(key))
+    let _ = settle(mut st)
+    assert st.hover == .Some(key)
+    let _ = st.touch(.Move, 1.0, 1.0)
+    let _ = st.touch(.Leave, 0.0, 0.0)
+    assert st.hover.is_none()
+}
