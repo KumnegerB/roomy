@@ -36,6 +36,7 @@ lld-link /nologo /out:"$PSScriptRoot/Roomy.exe" /subsystem:windows /entry:mainCR
     /stack:8388608 /opt:ref /opt:safeicf /Brepro /manifest:no `
     /nodefaultlib:msvcrt /nodefaultlib:vcruntime /nodefaultlib:ucrt '@objects.rsp' roomy.res `
     libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib `
-    legacy_stdio_definitions.lib advapi32.lib
+    legacy_stdio_definitions.lib advapi32.lib user32.lib gdi32.lib ole32.lib oleaut32.lib uuid.lib dxguid.lib `
+    d3d12.lib dxgi.lib dwrite.lib dcomp.lib dwmapi.lib imm32.lib shell32.lib shlwapi.lib psapi.lib version.lib
 Pop-Location
 Get-Item Roomy.exe
